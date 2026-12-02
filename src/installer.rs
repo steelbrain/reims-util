@@ -475,6 +475,7 @@ pub fn offline_installer(inst: &Installer, dir: &Path, r: &dyn Reporter) -> Resu
     progress::check(r)?;
     let mut d = Download::new(&inst.url, format!("Downloading {}", inst.label()));
     d.size = Some(inst.size);
+    d.parallel = true;
     let pkg = Dest::Region {
         file: &mut f,
         offset: pkg_at,
@@ -746,6 +747,7 @@ mod tests {
     /// macOS 12's and 26's do, through `<target>Applications`), and where it fails after placing
     /// the app (as Big Sur's does, needing zsh), the app gets the package as SharedSupport.dmg
     /// and the script starts its startosinstall on the volume.
+    #[cfg(unix)]
     #[test]
     fn install_script_runs_without_dirname_or_zsh() {
         use std::os::unix::fs::{PermissionsExt, symlink};
