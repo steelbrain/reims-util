@@ -136,26 +136,45 @@ pub fn make(sample: &[u8], o: &Options, added: &[added::Kext]) -> Result<Vec<u8>
     )?;
     let mut patches = Vec::new();
     if o.hide_vm {
-        for (comment, find, replace) in [
+        // Orchard: the third keeps the VM visible to the Sandbox kext alone. Safari's WebKit GPU
+        // process may open VideoToolbox's paravirtual decoder service only on a "virtual-device"
+        // (its profile's `(system-attribute virtual-device)`), which Sandbox reads through
+        // `kern.hv_vmm_present` by name, in the kernel: with the swap above that name answers 0,
+        // so Safari decoded VP9 on the guest's CPUs while the host's GPU decoder sat unused. Its
+        // literal now names `kern.hibernatecount`, which after the swap answers the real
+        // `hv_vmm_present`; every other reader, iCloud's and the App Store's among them, still
+        // reads 0. Count 0: each occurrence in the kext (none where a release has none).
+        for (comment, find, replace, identifier, count) in [
             (
                 "Hide the VM: kern.hibernatecount reads kern.hv_vmm_present (1 of 2)",
                 &b"hibernatehidready\0hibernatecount\0"[..],
                 &b"hibernatehidready\0hv_vmm_present\0"[..],
+                "kernel",
+                1,
             ),
             (
                 "Hide the VM: kern.hv_vmm_present reads kern.hibernatecount (2 of 2)",
                 &b"boot session UUID\0hv_vmm_present\0"[..],
                 &b"boot session UUID\0hibernatecount\0"[..],
+                "kernel",
+                1,
+            ),
+            (
+                "Orchard: Sandbox sees the VM (virtual-device) through kern.hibernatecount",
+                &b"kern.hv_vmm_present"[..],
+                &b"kern.hibernatecount"[..],
+                "com.apple.security.sandbox",
+                0,
             ),
         ] {
             let mut p = template(c, &["Kernel", "Patch"])?;
             p.insert("Arch".into(), "x86_64".into());
             p.insert("Base".into(), "".into());
             p.insert("Comment".into(), comment.into());
-            p.insert("Count".into(), 1.into());
+            p.insert("Count".into(), count.into());
             p.insert("Enabled".into(), true.into());
             p.insert("Find".into(), Value::Data(find.to_vec()));
-            p.insert("Identifier".into(), "kernel".into());
+            p.insert("Identifier".into(), identifier.into());
             p.insert("Limit".into(), 0.into());
             p.insert("Mask".into(), Value::Data(vec![]));
             p.insert("MaxKernel".into(), "".into());
