@@ -58,6 +58,9 @@ pub struct Options {
     /// Seconds the picker waits before it boots the default entry; 0 waits for a choice.
     pub timeout: u32,
     pub boot_args: String,
+    /// The installer's language, as macOS's `prev-lang:kbd` holds it (`en-US:0`, `zh-Hans:252`).
+    /// Empty leaves it unset, so the installer asks which language to use.
+    pub prev_lang: String,
     /// System Integrity Protection on (`csr-active-config` 0), or off (0x67, as the measured
     /// guests ran).
     pub sip: bool,
@@ -204,28 +207,7 @@ pub fn make(sample: &[u8], o: &Options, added: &[added::Kext]) -> Result<Vec<u8>
     )?;
     set(c, &["Misc", "Security"], "Vault", "Optional".into())?;
 
-    let nvram = &["NVRAM", "Add", APPLE_NVRAM];
-    set(c, nvram, "boot-args", o.boot_args.trim().into())?;
-    let csr: u32 = if o.sip { 0 } else { 0x67 };
-    set(
-        c,
-        nvram,
-        "csr-active-config",
-        Value::Data(csr.to_le_bytes().to_vec()),
-    )?;
-    set(c, nvram, "prev-lang:kbd", Value::Data(b"en-US:0".to_vec()))?;
-    // Deleted before they are added, so the image's values win over what NVRAM holds.
-    let delete = dict(c, &["NVRAM", "Delete"])?;
-    let mut names: Vec<Value> = match delete.get(APPLE_NVRAM) {
-        Some(Value::Array(a)) => a.clone(),
-        _ => vec![],
-    };
-    for n in ["boot-args", "csr-active-config", "prev-lang:kbd"] {
-        if !names.iter().any(|v| v.as_string() == Some(n)) {
-            names.push(n.into());
-        }
-    }
-    delete.insert(APPLE_NVRAM.into(), Value::Array(names));
+    apple_nvram(c, o)?;
 
     let g = &["PlatformInfo", "Generic"];
     set(c, &["PlatformInfo"], "Automatic", true.into())?;
@@ -274,6 +256,54 @@ pub fn make(sample: &[u8], o: &Options, added: &[added::Kext]) -> Result<Vec<u8>
     let mut out = Vec::new();
     root.to_writer_xml(&mut out).context("write config.plist")?;
     Ok(out)
+}
+
+/// The Apple NVRAM variables the image sets. A language is only set when one is asked for: left
+/// out, macOS's installer asks which language to use.
+fn apple_nvram(c: &mut Dictionary, o: &Options) -> Result<()> {
+    let nvram = &["NVRAM", "Add", APPLE_NVRAM];
+    set(c, nvram, "boot-args", o.boot_args.trim().into())?;
+    let csr: u32 = if o.sip { 0 } else { 0x67 };
+    set(
+        c,
+        nvram,
+        "csr-active-config",
+        Value::Data(csr.to_le_bytes().to_vec()),
+    )?;
+    let lang = o.prev_lang.trim();
+    // The sample's comment on its own value (ru-RU:252), which no longer describes the image's.
+    dict(c, nvram)?.remove("#INFO (prev-lang:kbd)");
+    if lang.is_empty() {
+        // OpenCore's sample sets one (ru-RU:252): left in, it would decide the language and the
+        // installer could not ask.
+        dict(c, nvram)?.remove("prev-lang:kbd");
+    } else {
+        set(
+            c,
+            nvram,
+            "prev-lang:kbd",
+            Value::Data(lang.as_bytes().to_vec()),
+        )?;
+    }
+    // Deleted before they are added, so the image's values win over what NVRAM holds. A
+    // language is deleted only where this image sets one: a name Delete lists but Add lacks is
+    // deleted at every boot, which would erase the language the installer put in NVRAM.
+    let delete = dict(c, &["NVRAM", "Delete"])?;
+    let mut names: Vec<Value> = match delete.get(APPLE_NVRAM) {
+        Some(Value::Array(a)) => a.clone(),
+        _ => vec![],
+    };
+    names.retain(|v| v.as_string() != Some("prev-lang:kbd"));
+    for n in ["boot-args", "csr-active-config"] {
+        if !names.iter().any(|v| v.as_string() == Some(n)) {
+            names.push(n.into());
+        }
+    }
+    if !lang.is_empty() {
+        names.push("prev-lang:kbd".into());
+    }
+    delete.insert(APPLE_NVRAM.into(), Value::Array(names));
+    Ok(())
 }
 
 /// Kernel > Add's entries, made from the sample's first: `added`, in its order, on the Darwin
@@ -474,6 +504,108 @@ mod tests {
                 ["ReimsGraphics.kext", "Contents/MacOS/ReimsGraphics", "", ""],
                 ["RgfxGate.kext", "Contents/MacOS/RgfxGate", "", ""],
             ]
+        );
+    }
+
+    fn nvram_sample() -> Dictionary {
+        let mut add = Dictionary::new();
+        add.insert("boot-args".into(), "".into());
+        add.insert("csr-active-config".into(), Value::Data(vec![]));
+        add.insert("prev-lang:kbd".into(), Value::Data(b"ru-RU:252".to_vec()));
+        add.insert(
+            "#INFO (prev-lang:kbd)".into(),
+            "en:252 (ABC), set 656e3a323532".into(),
+        );
+        let mut apple = Dictionary::new();
+        apple.insert(APPLE_NVRAM.into(), Value::Dictionary(add));
+        // As an image an earlier reims-util made lists them, without csr-active-config: the
+        // test checks it is added back.
+        let deleted: Vec<Value> = ["boot-args", "prev-lang:kbd"]
+            .iter()
+            .map(|n| Value::String(n.to_string()))
+            .collect();
+        let mut deletes = Dictionary::new();
+        deletes.insert(APPLE_NVRAM.into(), Value::Array(deleted));
+        let mut nvram = Dictionary::new();
+        nvram.insert("Add".into(), Value::Dictionary(apple));
+        nvram.insert("Delete".into(), Value::Dictionary(deletes));
+        let mut root = Dictionary::new();
+        root.insert("NVRAM".into(), Value::Dictionary(nvram));
+        root
+    }
+
+    fn nvram_options(prev_lang: &str) -> Options {
+        Options {
+            smbios: Smbios {
+                model: "iMac20,1".into(),
+                serial: "C02JT8YJPN5T".into(),
+                mlb: "C02123456789ABCDE".into(),
+                uuid: "00000000-0000-0000-0000-000000000000".into(),
+                rom: "001122334455".into(),
+            },
+            timeout: 5,
+            boot_args: "keepsyms=1".into(),
+            prev_lang: prev_lang.into(),
+            sip: true,
+            cpuid_spoof: true,
+            hide_vm: true,
+            graphical_picker: true,
+            show_picker: false,
+        }
+    }
+
+    #[test]
+    fn prev_lang_empty_asks_the_installer() {
+        // Whitespace alone is no language: it is trimmed to none.
+        for lang in ["", " "] {
+            let mut root = nvram_sample();
+            apple_nvram(&mut root, &nvram_options(lang)).unwrap();
+            let add = dict(&mut root, &["NVRAM", "Add", APPLE_NVRAM]).unwrap();
+            assert!(!add.contains_key("prev-lang:kbd"), "{lang:?}");
+            assert!(!add.contains_key("#INFO (prev-lang:kbd)"), "{lang:?}");
+            // A name Delete lists but Add lacks is deleted at every boot, and the installer puts
+            // the language it asked about in NVRAM: it must survive them.
+            let delete = dict(&mut root, &["NVRAM", "Delete"]).unwrap();
+            let names = delete.get(APPLE_NVRAM).and_then(Value::as_array).unwrap();
+            assert!(
+                !names.iter().any(|v| v.as_string() == Some("prev-lang:kbd")),
+                "{lang:?}"
+            );
+            assert!(names.iter().any(|v| v.as_string() == Some("boot-args")));
+            assert!(
+                names
+                    .iter()
+                    .any(|v| v.as_string() == Some("csr-active-config"))
+            );
+        }
+    }
+
+    #[test]
+    fn prev_lang_given_is_written_trimmed() {
+        let mut root = nvram_sample();
+        apple_nvram(&mut root, &nvram_options(" zh-Hans:252 ")).unwrap();
+        let add = dict(&mut root, &["NVRAM", "Add", APPLE_NVRAM]).unwrap();
+        assert!(!add.contains_key("#INFO (prev-lang:kbd)"));
+        match add.get("prev-lang:kbd") {
+            Some(Value::Data(d)) => assert_eq!(d.as_slice(), "zh-Hans:252".as_bytes()),
+            v => panic!("prev-lang:kbd is {v:?}"),
+        }
+        // Deleted before it is added, so the image's value wins over what NVRAM holds.
+        let delete = dict(&mut root, &["NVRAM", "Delete"]).unwrap();
+        let names = delete.get(APPLE_NVRAM).and_then(Value::as_array).unwrap();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|v| v.as_string() == Some("prev-lang:kbd"))
+                .count(),
+            1
+        );
+        // The rest of the list stays as an image an earlier reims-util made lists it.
+        assert!(names.iter().any(|v| v.as_string() == Some("boot-args")));
+        assert!(
+            names
+                .iter()
+                .any(|v| v.as_string() == Some("csr-active-config"))
         );
     }
 }

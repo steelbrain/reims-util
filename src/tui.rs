@@ -264,6 +264,7 @@ impl App {
                     },
                     boot_args: config::DEFAULT_BOOT_ARGS.into(),
                     verbose_boot: form.toggle(6),
+                    prev_lang: None,
                     disable_sip: !form.toggle(4),
                     no_cpuid_spoof: false,
                     show_vm: !form.toggle(5),

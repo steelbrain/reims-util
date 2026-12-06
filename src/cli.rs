@@ -43,7 +43,7 @@ pub struct Cli {
 pub enum Command {
     /// Make an OpenCore boot image, and write OVMF beside it
     #[command(after_help = OPENCORE_HELP)]
-    Opencore(OpencoreArgs),
+    Opencore(Box<OpencoreArgs>),
     /// Make an online installer: Apple's recovery image, which installs the newest release of
     /// its macOS (10.13 to 26) over the network
     #[command(after_help = ONLINE_HELP)]
@@ -93,6 +93,11 @@ pub struct OpencoreArgs {
     /// Show the kernel's messages while it boots (adds -v to the boot arguments)
     #[arg(long)]
     pub verbose_boot: bool,
+    /// The installer's language, as macOS's prev-lang:kbd holds it (en-US:0, zh-Hans:252);
+    /// unset leaves it out, so the installer asks which language to use unless the VM's NVRAM
+    /// holds one already
+    #[arg(long)]
+    pub prev_lang: Option<String>,
     /// Turn System Integrity Protection off
     #[arg(long)]
     pub disable_sip: bool,
@@ -352,6 +357,7 @@ pub fn opencore_options(a: &OpencoreArgs) -> Result<opencore::Options> {
             smbios: id,
             timeout: a.timeout,
             boot_args,
+            prev_lang: a.prev_lang.as_deref().unwrap_or("").trim().to_string(),
             sip: !a.disable_sip,
             cpuid_spoof: !a.no_cpuid_spoof,
             hide_vm: !a.show_vm,

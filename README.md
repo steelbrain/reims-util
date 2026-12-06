@@ -96,6 +96,10 @@ What's in the image, and why:
 - **macOS doesn't see it runs in a VM**, so iCloud and the App Store let you sign in.
   `--show-vm` turns that off.
 - **System Integrity Protection on**, as on a real Mac. `--disable-sip` turns it off.
+- **The installer's language left to it**: macOS's installer asks which language to use, and
+  puts the answer in NVRAM, which keeps it through the VM's boots — a VM whose NVRAM holds one
+  already boots in it without asking. `--prev-lang en-US:0` starts a fresh installer in one
+  instead, as a Mac's `prev-lang:kbd` names it (`zh-Hans:252` for a Chinese one).
 
 `--timeout` sets how long a shown picker waits (0 waits for you), `--boot-args` the kernel's boot
 arguments, and `--verbose-boot` shows the kernel's messages while it boots.
