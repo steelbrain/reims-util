@@ -1,5 +1,5 @@
 //! Full macOS installers, from Apple's software update catalog: `InstallAssistant.pkg`, which
-//! holds "Install macOS <name>.app" whole, for macOS 11 Big Sur and later.
+//! holds `Install macOS <name>.app` whole, for macOS 11 Big Sur and later.
 //!
 //! The catalog (an XML plist, gzipped, over HTTPS) lists products. A full installer is a product
 //! with `ExtendedMetaInfo > InstallAssistantPackageIdentifiers` and an `InstallAssistant.pkg`
