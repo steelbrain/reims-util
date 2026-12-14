@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- OpenCore images boot with `clump_size=16` in their default boot-args, now
+  `keepsyms=1 tlbto_us=0 vti=9 clump_size=16`: the guest kernel hands out pages in clumps of 16,
+  so the guest memory the host imports for its GPU comes in fewer separate runs. A
+  `--boot-args` of your own replaces the default, so add `clump_size=16` to it to keep this.
 - OpenCore images no longer preset the installer's language: macOS's installer asks which
   language to use (a VM whose NVRAM already holds one keeps it without asking), and the
   language it puts in NVRAM survives the VM's boots. `--prev-lang en-US:0` starts it in

@@ -45,9 +45,10 @@ pub fn drivers(o: &Options) -> Vec<&'static str> {
     d
 }
 
-/// Arguments for every boot: kernel symbols in panic logs, and no panics on a TLB shootdown or a
-/// timeout a vCPU took because the host descheduled it.
-pub const DEFAULT_BOOT_ARGS: &str = "keepsyms=1 tlbto_us=0 vti=9";
+/// Arguments for every boot: kernel symbols in panic logs, no panics on a TLB shootdown or a
+/// timeout a vCPU took because the host descheduled it, and pages handed out in clumps of 16
+/// (`clump_size`), so the guest memory the host imports for its GPU comes in fewer separate runs.
+pub const DEFAULT_BOOT_ARGS: &str = "keepsyms=1 tlbto_us=0 vti=9 clump_size=16";
 
 /// Apple's NVRAM variables' GUID.
 const APPLE_NVRAM: &str = "7C436110-AB2A-4BBB-A880-FE41995C9F82";
