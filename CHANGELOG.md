@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The offline installer's `install-macos.sh` no longer installs onto a link to `/`: where
+  `/Volumes/Untitled` was a link to Recovery's own read-only system and the VM's disk had been
+  erased under another name, it took that link and failed. It now takes `Macintosh HD` or
+  `Untitled` only where it is a volume it can write to, and not a link, `/` or the installer's
+  own volumes; failing both, it takes the one empty volume it can write to. Where there is no
+  such volume, or several, or the volume given after the script's path is not one, it lists
+  what `/Volumes` holds, with the command that installs onto each volume it can write to, empty
+  or not, and installs nothing.
 - OpenCore images boot with `clump_size=16` in their default boot-args, now
   `keepsyms=1 tlbto_us=0 vti=9 clump_size=16`: the guest kernel hands out pages in clumps of 16,
   so the guest memory the host imports for its GPU comes in fewer separate runs. A

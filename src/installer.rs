@@ -568,6 +568,11 @@ fn copy_range(src: &mut File, from: u64, dst: &mut File, to: u64, len: u64) -> R
 
 /// The script on an installer image that installs its macOS from Recovery's Terminal.
 fn install_script(inst: &Installer) -> String {
+    install_script_over(inst, "/Volumes")
+}
+
+/// [`install_script`], finding volumes in `volumes`, where macOS mounts them in /Volumes.
+fn install_script_over(inst: &Installer, volumes: &str) -> String {
     format!(
         r#"#!/bin/sh
 # Installs {label} from the InstallAssistant.pkg beside this script, with no
@@ -577,31 +582,102 @@ fn install_script(inst: &Installer) -> String {
 #   {command}
 #
 # It installs onto the volume named Macintosh HD, or else Untitled (Disk Utility's name for
-# it); for another, give its path after the script's.
+# it), or else the one empty volume it can write to; for another, give its path after the
+# script's. It never installs onto a link to / (Recovery's own system), this installer's own
+# volumes or a read-only volume. Where it finds no volume, or several empty ones, it lists
+# what /Volumes holds and installs nothing.
 #
 # It installs the package's Install macOS app onto that volume, then runs the app's
 # startosinstall, which restarts the VM into the installer.
 
 set -e
-# This script's directory, without dirname, which the Recovery of macOS 11 and 12 lacks.
+# This script's directory, without dirname, which the Recovery of macOS 11 and 12 lacks, with
+# its links resolved, as the volumes' are below.
 case $0 in
     */*) here=${{0%/*}} ;;
     *) here=. ;;
 esac
-here=$(cd "$here" && pwd)
+here=$(cd -P "$here" && pwd -P)
+volumes='{volumes}'
+
+# Why $1 is no volume to install onto, or nothing where it is one: a link, such as one to /,
+# Recovery's own system, which is read-only; this installer's own volumes; or a read-only
+# volume. Recovery runs this as root, and test -w asks access(2), which says no to root as well
+# on a read-only volume.
+why_not() {{
+    real=$(cd -P "$1" 2>/dev/null && pwd -P) || real=
+    if [ -L "$1" ] && [ "$real" = / ]; then
+        echo "a link to /, Recovery's own system"
+    elif [ -L "$1" ]; then
+        echo "a link to ${{real:-nothing}}, not a volume"
+    elif [ -z "$real" ]; then
+        echo "not a folder"
+    elif [ "$real" = / ]; then
+        echo "Recovery's own system"
+    elif [ "$real" = "$here" ]; then
+        echo "this installer's own volume"
+    elif [ -d "$1/com.apple.recovery.boot" ]; then
+        echo "the installer's Recovery volume"
+    elif [ ! -w "$1" ]; then
+        echo "read-only"
+    fi
+}}
+
+# Whether the volume $1 holds only hidden files, as one Disk Utility has just erased does.
+empty() {{
+    for f in "$1"/*; do
+        if [ -e "$f" ] || [ -L "$f" ]; then return 1; fi
+    done
+    return 0
+}}
+
+# Says why there is no volume to install onto ($1) and what /Volumes holds, then stops,
+# before anything is installed.
+refuse() {{
+    echo "$1" >&2
+    echo "In $volumes:" >&2
+    for v in "$volumes"/*; do
+        if [ -e "$v" ] || [ -L "$v" ]; then
+            why=$(why_not "$v")
+            if [ -z "$why" ] && empty "$v"; then
+                why="empty; to install onto it, run: sh $0 \"$v\""
+            elif [ -z "$why" ]; then
+                why="not empty; to install onto it anyway, run: sh $0 \"$v\""
+            fi
+            printf '  %s: %s\n' "${{v##*/}}" "$why" >&2
+        fi
+    done
+    echo "To install onto a volume, give its path after the script's: sh $0 \"$volumes/NAME\"" >&2
+    exit 1
+}}
+
 target=${{1:-}}
-if [ -z "$target" ]; then
+if [ -n "$target" ]; then
+    if [ "$target" != / ]; then target=${{target%/}}; fi
+    why=$(why_not "$target")
+    if [ -n "$why" ]; then refuse "Not installing onto $target: $why."; fi
+else
     # Disk Utility names an erased disk Untitled unless told otherwise.
-    for v in "/Volumes/Macintosh HD" "/Volumes/Untitled"; do
-        if [ -d "$v" ]; then target=$v; break; fi
+    for v in "$volumes/Macintosh HD" "$volumes/Untitled"; do
+        if [ -d "$v" ] && [ -z "$(why_not "$v")" ]; then target=$v; break; fi
     done
 fi
-target=${{target%/}}
-if [ -z "$target" ] || [ ! -d "$target" ]; then
-    echo "There is no ${{target:-/Volumes/Macintosh HD}}: erase the VM's disk in Disk Utility" >&2
-    echo "first, or give the volume to install onto. These are mounted:" >&2
-    ls /Volumes >&2
-    exit 1
+if [ -z "$target" ]; then
+    # Neither, as where the disk was erased under another name or Untitled is a link to /: the
+    # one empty volume to install onto. A volume with files, such as the Data volume of a
+    # macOS already there, is taken only when given.
+    n=0
+    for v in "$volumes"/*; do
+        if [ -d "$v" ] && [ -z "$(why_not "$v")" ] && empty "$v"; then
+            n=$((n + 1))
+            target=$v
+        fi
+    done
+    if [ "$n" = 0 ]; then
+        refuse "There is no volume to install onto: erase the VM's disk in Disk Utility (APFS) first."
+    elif [ "$n" != 1 ]; then
+        refuse "There are $n empty volumes to install onto: give the one to install onto."
+    fi
 fi
 
 # The package's postinstall script copies the package into the app as $3Applications/...,
@@ -761,7 +837,7 @@ mod tests {
             digest: None,
         };
         // The tools the script and the fake installer run, and no others.
-        let tools = ["mkdir", "ln", "rm", "chmod", "cp", "ls", "cat"];
+        let tools = ["mkdir", "ln", "rm", "chmod", "cp", "cat"];
         let tool = |t: &str| {
             ["/bin", "/usr/bin"]
                 .iter()
@@ -842,6 +918,325 @@ exit 1
             );
             assert!(!link_left, "{case}");
         }
+    }
+
+    /// Puts `tools` in `bin`, each running the system's tool only on absolute paths inside `root`
+    /// once links are resolved, so a script that follows a link to / fails there instead of
+    /// writing to the host's own folders.
+    fn guarded_tools(bin: &Path, root: &Path, tools: &[&str]) {
+        use std::os::unix::fs::PermissionsExt;
+        for t in tools {
+            let real = ["/bin", "/usr/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(t))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("no {t}"));
+            let guard = format!(
+                r#"#!/bin/sh
+for a do
+    case $a in
+    /*)
+        d=$a
+        while [ -n "$d" ] && [ ! -d "$d" ]; do d=${{d%/*}}; done
+        r=$(cd -P "${{d:-/}}" && pwd -P)
+        case $r/ in
+        '{root}'/*) ;;
+        *) echo "{t}: $a is outside the test's folder" >&2; exit 1 ;;
+        esac
+        ;;
+    esac
+done
+exec '{real}' "$@"
+"#,
+                root = root.display(),
+                real = real.display(),
+            );
+            std::fs::write(bin.join(t), guard).unwrap();
+            std::fs::set_permissions(bin.join(t), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// The volume the script installs onto with none given, and the ones it refuses, given or
+    /// not. It never takes a link to / (here, Untitled), this installer's own volumes or a
+    /// read-only volume. With neither Macintosh HD nor Untitled to install onto, it takes the one
+    /// empty volume it can write to; where there is none, or more than one, or the volume given
+    /// is not one, it says what /Volumes holds, with the command for each volume it can write
+    /// to, and installs nothing.
+    #[test]
+    fn install_script_picks_a_volume_it_can_install_onto() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        #[derive(Clone, Copy, PartialEq)]
+        enum V {
+            Empty,
+            Full,
+            ReadOnly,
+            ToRoot,
+        }
+        let i = Installer {
+            product: "142-28081".into(),
+            title: "macOS Tahoe".into(),
+            version: "26.7.1".into(),
+            build: "25G241".into(),
+            posted: "2026-09-28".into(),
+            size: 0,
+            url: String::new(),
+            integrity_url: None,
+            digest: None,
+        };
+        let none = "There is no volume to install onto: erase the VM's disk in Disk Utility (APFS) \
+                    first.";
+        let to_root = "  Untitled: a link to /, Recovery's own system";
+        // What it is; what /Volumes holds beside Installer and RECOVERY; the volume given; the
+        // volume it installs onto, or none where it refuses; and what it says where it refuses.
+        // {script} and {volumes} stand for the script's path and the folder of volumes.
+        #[allow(clippy::type_complexity)]
+        let cases: &[(&str, &[(&str, V)], Option<&str>, Option<&str>, &[&str])] = &[
+            (
+                "the disk erased under another name",
+                &[("Mac", V::Empty)],
+                None,
+                Some("Mac"),
+                &[],
+            ),
+            (
+                "Untitled a link to /",
+                &[("Untitled", V::ToRoot), ("Mac", V::Empty)],
+                None,
+                Some("Mac"),
+                &[],
+            ),
+            (
+                "Macintosh HD before any other",
+                &[
+                    ("Untitled", V::ToRoot),
+                    ("Macintosh HD", V::Full),
+                    ("Mac", V::Empty),
+                ],
+                None,
+                Some("Macintosh HD"),
+                &[],
+            ),
+            (
+                "two empty volumes",
+                &[("Untitled", V::ToRoot), ("A", V::Empty), ("B", V::Empty)],
+                None,
+                None,
+                &[
+                    "There are 2 empty volumes to install onto: give the one to install onto.",
+                    "  A: empty; to install onto it, run: sh {script} \"{volumes}/A\"",
+                    "  B: empty; to install onto it, run: sh {script} \"{volumes}/B\"",
+                    to_root,
+                ],
+            ),
+            (
+                "no volume",
+                &[("Untitled", V::ToRoot)],
+                None,
+                None,
+                &[
+                    none,
+                    "In {volumes}:",
+                    "  Installer: this installer's own volume",
+                    "  RECOVERY: the installer's Recovery volume",
+                    to_root,
+                    "To install onto a volume, give its path after the script's: sh {script} \
+                     \"{volumes}/NAME\"",
+                ],
+            ),
+            (
+                "a kept system",
+                &[
+                    ("Macintosh HD", V::ReadOnly),
+                    ("Macintosh HD - Data", V::Full),
+                ],
+                None,
+                None,
+                &[
+                    none,
+                    "  Macintosh HD: read-only",
+                    "  Macintosh HD - Data: not empty; to install onto it anyway, run: \
+                     sh {script} \"{volumes}/Macintosh HD - Data\"",
+                ],
+            ),
+            (
+                "a link to / given",
+                &[("Untitled", V::ToRoot), ("Mac", V::Empty)],
+                Some("{volumes}/Untitled"),
+                None,
+                &["Not installing onto {volumes}/Untitled: a link to /, Recovery's own system."],
+            ),
+            (
+                "/ given",
+                &[("Mac", V::Empty)],
+                Some("/"),
+                None,
+                &["Not installing onto /: Recovery's own system."],
+            ),
+            (
+                "a read-only volume given",
+                &[("Mac", V::ReadOnly)],
+                Some("{volumes}/Mac/"),
+                None,
+                &["Not installing onto {volumes}/Mac: read-only."],
+            ),
+        ];
+        // Each case's installer: it notes that it ran, refuses a target outside the test's
+        // folder, and places the app with the package in it, as 26's does.
+        let installer = |root: &Path| {
+            format!(
+                r#"#!/bin/sh
+pkg=$2 target=$4
+: > '{root}/ran'
+case $(cd -P "$target" && pwd -P)/ in
+'{root}'/*) ;;
+*) echo "installer: $target is outside the test's folder" >&2; exit 1 ;;
+esac
+app="$target/Applications/Install macOS Tahoe.app"
+ss="${{target}}Applications/Install macOS Tahoe.app/Contents/SharedSupport"
+mkdir -p "$app/Contents/Resources" "$ss"
+printf '#!/bin/sh\necho "$@" > "%s/started"\n' "$target" > "$app/Contents/Resources/startosinstall"
+chmod 755 "$app/Contents/Resources/startosinstall"
+cp "$pkg" "$ss/SharedSupport.dmg"
+"#,
+                root = root.display()
+            )
+        };
+        let tmp = |n: usize| {
+            let t = std::env::temp_dir().join(format!(
+                "reims-util-test-volumes-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&t);
+            std::fs::create_dir_all(&t).unwrap();
+            std::fs::canonicalize(&t).unwrap()
+        };
+        // Root writes to a read-only folder of its own, so it runs no read-only case.
+        let probe = tmp(cases.len());
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let root_user = std::fs::write(probe.join("f"), "").is_ok();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&probe).unwrap();
+        let mut failed = Vec::new();
+        for (n, &(what, vols, given, want, says)) in cases.iter().enumerate() {
+            if root_user && vols.iter().any(|&(_, k)| k == V::ReadOnly) {
+                eprintln!("{what}: not run, as root writes to read-only folders");
+                continue;
+            }
+            let root = tmp(n);
+            let (bin, volumes) = (root.join("bin"), root.join("Volumes"));
+            let here = volumes.join("Installer");
+            let recovery = volumes.join("RECOVERY/com.apple.recovery.boot");
+            for d in [&bin, &here, &recovery] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            std::fs::write(recovery.join("BaseSystem.dmg"), "").unwrap();
+            guarded_tools(&bin, &root, &["mkdir", "ln", "rm", "chmod", "cp"]);
+            std::fs::write(bin.join("installer"), installer(&root)).unwrap();
+            std::fs::set_permissions(
+                bin.join("installer"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let script = here.join("install-macos.sh");
+            let vol_dir = volumes.display().to_string();
+            std::fs::write(&script, install_script_over(&i, &vol_dir)).unwrap();
+            std::fs::write(here.join(PACKAGE), "the package").unwrap();
+            for &(name, kind) in vols {
+                let v = volumes.join(name);
+                match kind {
+                    V::ToRoot => symlink("/", &v).unwrap(),
+                    _ => std::fs::create_dir(&v).unwrap(),
+                }
+                match kind {
+                    V::Full => std::fs::write(v.join("Users"), "").unwrap(),
+                    V::ReadOnly => {
+                        std::fs::set_permissions(&v, std::fs::Permissions::from_mode(0o555))
+                            .unwrap()
+                    }
+                    _ => {}
+                }
+            }
+            let fill = |s: &str| {
+                s.replace("{script}", &script.display().to_string())
+                    .replace("{volumes}", &vol_dir)
+            };
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.arg(&script);
+            if let Some(g) = given {
+                sh.arg(fill(g));
+            }
+            let out = sh
+                .env_clear()
+                .env("PATH", &bin)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            let ran = root.join("ran").exists();
+            // Every Applications folder the script made in a volume, and every link beside one.
+            let mut made = Vec::new();
+            for e in std::fs::read_dir(&volumes).unwrap() {
+                let e = e.unwrap();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with("Applications") {
+                    made.push(name);
+                } else if !e.file_type().unwrap().is_symlink()
+                    && e.path().join("Applications").symlink_metadata().is_ok()
+                {
+                    made.push(format!("{name}/Applications"));
+                }
+            }
+            made.sort();
+            let started = want.and_then(|v| {
+                std::fs::read_to_string(volumes.join(v).join("started"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            });
+            for &(name, kind) in vols {
+                if kind == V::ReadOnly {
+                    let v = volumes.join(name);
+                    std::fs::set_permissions(&v, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+            std::fs::remove_dir_all(&root).unwrap();
+            let mut wrong = Vec::new();
+            match want {
+                Some(v) => {
+                    let target = volumes.join(v);
+                    if !out.status.success() {
+                        wrong.push("it failed".to_string());
+                    }
+                    let start = format!("--agreetolicense --volume {}", target.display());
+                    if started.as_deref() != Some(start.as_str()) {
+                        wrong.push(format!("startosinstall ran with {started:?}"));
+                    }
+                    if made != [format!("{v}/Applications")] {
+                        wrong.push(format!("it made {made:?}"));
+                    }
+                }
+                None => {
+                    if out.status.success() {
+                        wrong.push("it succeeded".to_string());
+                    }
+                    if ran {
+                        wrong.push("installer ran".to_string());
+                    }
+                    if !made.is_empty() {
+                        wrong.push(format!("it made {made:?}"));
+                    }
+                    for s in says {
+                        let line = fill(s);
+                        if !err.lines().any(|l| l == line) {
+                            wrong.push(format!("it did not say {line:?}"));
+                        }
+                    }
+                }
+            }
+            if !wrong.is_empty() {
+                failed.push(format!("{what}: {}; stderr:\n{err}", wrong.join("; ")));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
     #[test]
