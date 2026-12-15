@@ -1464,19 +1464,28 @@ cp "$pkg" "$ss/SharedSupport.dmg"
     }
 
     /// A kept image is not written where it holds this script already, or where its Installer
-    /// volume is not the one this layout makes (here, a MiB bigger, beside a script of a MiB).
+    /// volume is not the one this layout makes (here, with an earlier script, one whose partition
+    /// table ends its first partition a sector early).
     #[test]
     fn a_kept_image_with_this_script_or_another_layout_is_not_written() {
+        use std::io::Write;
         let i = small_installer();
         let dir = refresh_dir("same");
         let (disk, script_at) = layout_and_script(&i);
-        let big = format!("#!/bin/sh\n{}\n", "#".repeat(1 << 20));
-        for (script, want) in [
-            (install_script(&i), Refresh::Same),
-            (big, Refresh::OtherLayout),
+        let earlier = "#!/bin/sh\necho an earlier script\n".to_string();
+        for (script, moved, want) in [
+            (install_script(&i), false, Refresh::Same),
+            (earlier, true, Refresh::OtherLayout),
         ] {
             let path = dir.join("kept.img");
             kept_image(&i, &script, &path);
+            if moved {
+                // Entry 0, at sector 2, holds the partition's last sector at 40.
+                let (_, last) = disk.partition(0).unwrap();
+                let mut f = OpenOptions::new().write(true).open(&path).unwrap();
+                f.seek(SeekFrom::Start(2 * 512 + 40)).unwrap();
+                f.write_all(&(last - 1).to_le_bytes()).unwrap();
+            }
             let before = std::fs::read(&path).unwrap();
             let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
             assert_eq!(refresh_script(&path, &disk, script_at).unwrap(), want);
