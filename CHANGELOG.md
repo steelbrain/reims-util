@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- An offline installer image already there gets this reims-util's `install-macos.sh` when
+  `offline-installer` runs again and finds its package whole, so an image made before the fix
+  below gets the fixed script without a new download. Only the image's Installer volume's
+  structures and the script are written, in place (a few MiB); the package, the partition table
+  and the RECOVERY volume are not, and the package is checked again after the write. While a VM
+  has the image open (QEMU's file lock, or on Windows its open file) the image is left as it is,
+  with a note saying so.
 - The offline installer's `install-macos.sh` no longer installs onto a link to `/`: where
   `/Volumes/Untitled` was a link to Recovery's own read-only system and the VM's disk had been
   erased under another name, it took that link and failed. It now takes `Macintosh HD` or

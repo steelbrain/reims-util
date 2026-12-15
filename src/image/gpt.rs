@@ -71,6 +71,18 @@ pub fn last_usable(sectors: u64) -> u64 {
     sectors - 1 - ENTRY_SECTORS - 1
 }
 
+/// The first and last sector of partition `i` in a table's `entries` (as [`table`] writes them,
+/// from sector 2), or None where the entry is empty or the entries are too short.
+pub fn sectors_of(entries: &[u8], i: usize) -> Option<(u64, u64)> {
+    let size = ENTRY_SIZE as usize;
+    let e = entries.get(i * size..(i + 1) * size)?;
+    if e[0..16].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let lba = |at: usize| u64::from_le_bytes(e[at..at + 8].try_into().unwrap_or_default());
+    Some((lba(32), lba(40)))
+}
+
 /// The table of a disk of `sectors` 512-byte sectors holding `parts`, as the sectors it takes:
 /// the protective MBR, the primary header and entries, and their backups.
 pub fn table(sectors: u64, disk_guid: [u8; 16], parts: &[Partition]) -> Vec<(u64, Data)> {

@@ -87,6 +87,35 @@ impl Disk {
         Ok(disk)
     }
 
+    /// The bytes laid at `at`, where a piece of bytes starts there.
+    pub fn bytes_at(&self, at: u64) -> Option<&[u8]> {
+        self.pieces.iter().find_map(|(a, d)| match d {
+            Data::Bytes(b) if *a == at => Some(b.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// The first and last sector of partition `i` (from 0), as the disk's table gives them.
+    pub fn partition(&self, i: usize) -> Option<(u64, u64)> {
+        gpt::sectors_of(self.bytes_at(2 * gpt::SECTOR)?, i)
+    }
+
+    /// Writes into `f` the disk's bytes that lie within its bytes `from..to`, leaving the rest of
+    /// `f`, and reserved files, as they are.
+    pub fn write_within(&self, f: &mut File, from: u64, to: u64) -> Result<()> {
+        self.check()?;
+        for (at, d) in &self.pieces {
+            if let Data::Bytes(b) = d
+                && *at >= from
+                && at + b.len() as u64 <= to
+            {
+                f.seek(SeekFrom::Start(*at))?;
+                f.write_all(b)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the disk's bytes into `f`, leaving reserved files as they are.
     fn write_bytes(&self, f: &mut File) -> Result<()> {
         for (at, d) in &self.pieces {

@@ -16,12 +16,12 @@
 
 use crate::chunklist::{ChunkCheck, Chunklist};
 use crate::http::{self, Check, Dest, Download, Headers};
-use crate::image::{self, Data, Fs, Volume};
+use crate::image::{self, Data, Disk, Fs, Volume};
 use crate::progress::{self, Reporter};
 use crate::recovery;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use plist::Value;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -335,7 +335,9 @@ const BASE_SYSTEM: &str = "BaseSystem.dmg";
 ///
 /// Both files are downloaded straight into their places in the image, checked against their
 /// chunklists, so the package is never on disk twice; an interrupted run is continued, and an
-/// image already there is checked, and repaired if it needs it.
+/// image already there is checked, and repaired if it needs it. An image already there whose
+/// install-macos.sh is another, such as an earlier reims-util's, gets this one's in place
+/// ([`refresh_script`]), unless a VM has the image open.
 pub fn offline_installer(inst: &Installer, dir: &Path, r: &dyn Reporter) -> Result<Outputs> {
     let major = inst.version.split('.').next().unwrap_or_default();
     let v = recovery::find(major)
@@ -360,48 +362,7 @@ pub fn offline_installer(inst: &Installer, dir: &Path, r: &dyn Reporter) -> Resu
         None => Box::new(http::NoCheck),
     };
 
-    let install_files = [
-        (
-            PACKAGE.to_string(),
-            Data::Reserved {
-                name: PACKAGE,
-                len: inst.size,
-            },
-        ),
-        (
-            "install-macos.sh".to_string(),
-            Data::Bytes(install_script(inst).into_bytes()),
-        ),
-    ];
-    let recovery_files = [
-        (
-            format!("com.apple.recovery.boot/{BASE_SYSTEM}"),
-            Data::Reserved {
-                name: BASE_SYSTEM,
-                len: rec.size(),
-            },
-        ),
-        (
-            "com.apple.recovery.boot/BaseSystem.chunklist".to_string(),
-            Data::Bytes(rec.chunklist.clone()),
-        ),
-    ];
-    // The package's volume first, so its place stays where it is when Apple's recovery image
-    // changes size between runs.
-    let disk = image::data_disk(&[
-        Volume {
-            fs: Fs::HfsPlus,
-            label: "Installer",
-            name: "macOS Installer",
-            files: &install_files,
-        },
-        Volume {
-            fs: Fs::Fat32,
-            label: "RECOVERY",
-            name: "macOS Recovery",
-            files: &recovery_files,
-        },
-    ])?;
+    let disk = image_layout(inst, &install_script(inst), rec.size(), &rec.chunklist)?;
     let (Some(pkg_at), Some(dmg_at)) = (disk.place(PACKAGE), disk.place(BASE_SYSTEM)) else {
         bail!("the image has no place for its files");
     };
@@ -423,6 +384,42 @@ pub fn offline_installer(inst: &Installer, dir: &Path, r: &dyn Reporter) -> Resu
                 .as_deref()
                 .is_none_or(|d| check_toc(&mut f, pkg_at, d).is_ok());
         if package {
+            // The script an earlier reims-util wrote is replaced with this one's.
+            drop(f);
+            let script_at = pkg_at + inst.size.next_multiple_of(image::hfsplus::BLOCK);
+            match refresh_script(&path, &disk, script_at)? {
+                Refresh::Same => {}
+                Refresh::Replaced => {
+                    // Checked again as it was before the write.
+                    let mut f = File::open(&path)?;
+                    ensure!(
+                        holds(&mut f, pkg_at, inst.size, pkg_check.as_mut(), r)?
+                            && inst
+                                .digest
+                                .as_deref()
+                                .is_none_or(|d| check_toc(&mut f, pkg_at, d).is_ok()),
+                        "{}'s installer does not check out after its install-macos.sh was \
+                         replaced",
+                        path.display()
+                    );
+                    r.note(&format!(
+                        "Replaced {}'s install-macos.sh with this reims-util's",
+                        path.display()
+                    ));
+                }
+                Refresh::InUse => r.note(&format!(
+                    "{} is open in a VM, so its install-macos.sh, which may be an earlier \
+                     reims-util's, stays as it is: run this again once no VM has it, or give the \
+                     volume to install onto after the script's path",
+                    path.display()
+                )),
+                Refresh::OtherLayout => r.note(&format!(
+                    "{}'s Installer volume is not where this reims-util puts it, so its \
+                     install-macos.sh stays as it is",
+                    path.display()
+                )),
+            }
+            let mut f = File::open(&path).with_context(|| format!("open {}", path.display()))?;
             if f.metadata()?.len() == disk.size
                 && holds(&mut f, dmg_at, rec.size(), &mut rec_check, r)?
             {
@@ -564,6 +561,151 @@ fn copy_range(src: &mut File, from: u64, dst: &mut File, to: u64, len: u64) -> R
     dst.seek(SeekFrom::Start(to))?;
     std::io::copy(&mut Read::by_ref(src).take(len), dst)?;
     Ok(())
+}
+
+/// An offline installer image's layout: the package and `script` on the HFS Plus `Installer`
+/// volume, and a recovery image of `rec_size` bytes and its `chunklist` on the FAT32 `RECOVERY`
+/// volume.
+fn image_layout(inst: &Installer, script: &str, rec_size: u64, chunklist: &[u8]) -> Result<Disk> {
+    let install_files = [
+        (
+            PACKAGE.to_string(),
+            Data::Reserved {
+                name: PACKAGE,
+                len: inst.size,
+            },
+        ),
+        (
+            "install-macos.sh".to_string(),
+            Data::Bytes(script.as_bytes().to_vec()),
+        ),
+    ];
+    let recovery_files = [
+        (
+            format!("com.apple.recovery.boot/{BASE_SYSTEM}"),
+            Data::Reserved {
+                name: BASE_SYSTEM,
+                len: rec_size,
+            },
+        ),
+        (
+            "com.apple.recovery.boot/BaseSystem.chunklist".to_string(),
+            Data::Bytes(chunklist.to_vec()),
+        ),
+    ];
+    // The package's volume first, so its place stays where it is when Apple's recovery image
+    // changes size between runs.
+    image::data_disk(&[
+        Volume {
+            fs: Fs::HfsPlus,
+            label: "Installer",
+            name: "macOS Installer",
+            files: &install_files,
+        },
+        Volume {
+            fs: Fs::Fat32,
+            label: "RECOVERY",
+            name: "macOS Recovery",
+            files: &recovery_files,
+        },
+    ])
+}
+
+/// What [`refresh_script`] found in a kept offline image, and did to it.
+#[derive(Debug, PartialEq)]
+enum Refresh {
+    /// It holds the script already, and was not written.
+    Same,
+    /// It held another script, and now holds this one.
+    Replaced,
+    /// A VM has it open, so it was not written.
+    InUse,
+    /// Its Installer volume is not the one the layout makes, so it was not written.
+    OtherLayout,
+}
+
+/// Gives the offline image at `path` the install-macos.sh `disk` lays out at `script_at`, where
+/// it holds another, such as an earlier reims-util's. The script follows the package on the
+/// Installer volume, and any script up to 128 KiB gives that volume the same size, so the image
+/// keeps its layout: the Installer volume's structures and the script are written again in
+/// place, as `disk` lays them out, and nothing else is (the package, the partition table and
+/// the RECOVERY volume stay as they are). It writes only where the image's first partition is
+/// the Installer volume `disk` makes, never while a VM has the image open, and reads the
+/// script back after the write.
+fn refresh_script(path: &Path, disk: &Disk, script_at: u64) -> Result<Refresh> {
+    let want = disk
+        .bytes_at(script_at)
+        .context("the layout has no script after the package")?;
+    let (first, last) = disk
+        .partition(0)
+        .context("the layout has no first partition")?;
+    let read = |f: &mut File, at: u64, len: usize| -> Result<Vec<u8>> {
+        let mut b = vec![0u8; len];
+        f.seek(SeekFrom::Start(at))?;
+        f.read_exact(&mut b)?;
+        Ok(b)
+    };
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let entries = read(&mut f, 2 * image::gpt::SECTOR, 128)?;
+    if image::gpt::sectors_of(&entries, 0) != Some((first, last)) {
+        return Ok(Refresh::OtherLayout);
+    }
+    if read(&mut f, script_at, want.len())? == want {
+        return Ok(Refresh::Same);
+    }
+    drop(f);
+    let Some(mut f) = open_exclusive(path)? else {
+        return Ok(Refresh::InUse);
+    };
+    let sector = image::gpt::SECTOR;
+    disk.write_within(&mut f, first * sector, (last + 1) * sector)?;
+    f.sync_all()?;
+    ensure!(
+        read(&mut f, script_at, want.len())? == want,
+        "{}'s install-macos.sh does not read back as written",
+        path.display()
+    );
+    Ok(Refresh::Replaced)
+}
+
+/// Opens the image at `path` to write, held against QEMU until the file is closed, or None
+/// where a QEMU (a VM) has it open. QEMU takes file locks on bytes of an image it opens (bytes
+/// 100 to 299, with open file description locks: its block/file-posix.c), so a write lock over
+/// the whole file is refused while one has the image, and keeps one from opening it until this
+/// file is closed.
+#[cfg(unix)]
+fn open_exclusive(path: &Path) -> Result<Option<File>> {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {} to write", path.display()))?;
+    match fcntl_lock(&f, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(f)),
+        Err(e) if e == rustix::io::Errno::AGAIN || e == rustix::io::Errno::ACCESS => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("lock {}", path.display())),
+    }
+}
+
+/// Opens the image at `path` to write, shared with no other process until the file is closed,
+/// or None where a QEMU (a VM) has it open: QEMU opens images sharing reading and writing (its
+/// block/file-win32.c), so an open that shares neither is refused while it has the image.
+#[cfg(windows)]
+fn open_exclusive(path: &Path) -> Result<Option<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // ERROR_SHARING_VIOLATION.
+    const SHARING_VIOLATION: i32 = 32;
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("open {} to write", path.display())),
+    }
 }
 
 /// The script on an installer image that installs its macOS from Recovery's Terminal.
@@ -1237,6 +1379,181 @@ cp "$pkg" "$ss/SharedSupport.dmg"
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// An installer of 3 MiB for the kept image tests.
+    fn small_installer() -> Installer {
+        Installer {
+            product: "142-28081".into(),
+            title: "macOS Tahoe".into(),
+            version: "26.7.1".into(),
+            build: "25G241".into(),
+            posted: "2026-09-28".into(),
+            size: 3 << 20,
+            url: String::new(),
+            integrity_url: None,
+            digest: None,
+        }
+    }
+
+    /// Writes at `path` an offline image of `i` holding `script`, as offline_installer lays it
+    /// out, its package bytes 0x5a and its recovery image a MiB of 0xa5.
+    fn kept_image(i: &Installer, script: &str, path: &Path) {
+        use std::io::Write;
+        let disk = image_layout(i, script, 1 << 20, b"a chunklist").unwrap();
+        let mut f = image::open_raw(&disk, path).unwrap();
+        for (name, byte, len) in [(PACKAGE, 0x5a, i.size), (BASE_SYSTEM, 0xa5, 1 << 20)] {
+            f.seek(SeekFrom::Start(disk.place(name).unwrap())).unwrap();
+            f.write_all(&vec![byte; len as usize]).unwrap();
+        }
+    }
+
+    /// This reims-util's layout of `i`'s image, and where it puts the script.
+    fn layout_and_script(i: &Installer) -> (Disk, u64) {
+        let disk = image_layout(i, &install_script(i), 1 << 20, b"a chunklist").unwrap();
+        let at = disk.place(PACKAGE).unwrap() + i.size.next_multiple_of(image::hfsplus::BLOCK);
+        (disk, at)
+    }
+
+    fn refresh_dir(what: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "reims-util-test-refresh-{what}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A kept image whose script an earlier reims-util wrote gets this one's in place: only the
+    /// Installer volume's structures and the script are written, the package, the partition
+    /// table and the RECOVERY volume stay byte for byte, and the volume reads as macOS would.
+    #[test]
+    fn a_kept_image_gets_this_script_in_place() {
+        let i = small_installer();
+        let dir = refresh_dir("replace");
+        let path = dir.join("kept.img");
+        kept_image(&i, "#!/bin/sh\necho an earlier script\n", &path);
+        let before = std::fs::read(&path).unwrap();
+        let (disk, script_at) = layout_and_script(&i);
+        assert_eq!(disk.size, before.len() as u64, "the same size class");
+        assert_eq!(
+            refresh_script(&path, &disk, script_at).unwrap(),
+            Refresh::Replaced
+        );
+        let after = std::fs::read(&path).unwrap();
+        let (first, last) = disk.partition(0).unwrap();
+        let (from, to) = ((first * 512) as usize, ((last + 1) * 512) as usize);
+        assert!(before[..from] == after[..from], "the table was written");
+        assert!(before[to..] == after[to..], "RECOVERY was written");
+        let files = image::hfsplus::tests::list(&after[from..to]);
+        let file = |n: &str| files.iter().find(|(f, _)| f == n).map(|(_, b)| b.clone());
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            file("install-macos.sh").unwrap(),
+            install_script(&i).as_bytes()
+        );
+        let pkg = file(PACKAGE).unwrap();
+        assert!(pkg.len() == 3 << 20 && pkg.iter().all(|&b| b == 0x5a));
+        // Once is enough: the image holds this script now.
+        assert_eq!(
+            refresh_script(&path, &disk, script_at).unwrap(),
+            Refresh::Same
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A kept image is not written where it holds this script already, or where its Installer
+    /// volume is not the one this layout makes (here, a MiB bigger, beside a script of a MiB).
+    #[test]
+    fn a_kept_image_with_this_script_or_another_layout_is_not_written() {
+        let i = small_installer();
+        let dir = refresh_dir("same");
+        let (disk, script_at) = layout_and_script(&i);
+        let big = format!("#!/bin/sh\n{}\n", "#".repeat(1 << 20));
+        for (script, want) in [
+            (install_script(&i), Refresh::Same),
+            (big, Refresh::OtherLayout),
+        ] {
+            let path = dir.join("kept.img");
+            kept_image(&i, &script, &path);
+            let before = std::fs::read(&path).unwrap();
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            assert_eq!(refresh_script(&path, &disk, script_at).unwrap(), want);
+            assert!(
+                std::fs::read(&path).unwrap() == before,
+                "{want:?}: it was written"
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                modified,
+                "{want:?}"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The other process of `a_kept_image_a_vm_has_open_keeps_its_script`: with
+    /// REIMS_UTIL_TEST_LOCK naming a file, it holds a read lock on it, as a VM's QEMU holds
+    /// locks on its images, until its stdin closes. Otherwise it does nothing.
+    #[test]
+    fn hold_a_lock_as_a_vm_does() {
+        let Some(path) = std::env::var_os("REIMS_UTIL_TEST_LOCK") else {
+            return;
+        };
+        let f = File::open(path).unwrap();
+        rustix::fs::fcntl_lock(&f, rustix::fs::FlockOperation::NonBlockingLockShared).unwrap();
+        println!("REIMS_UTIL_TEST_LOCKED");
+        let mut b = [0u8; 1];
+        while std::io::stdin().read(&mut b).unwrap_or(0) > 0 {}
+    }
+
+    /// A kept image another process holds a lock on, as a VM's QEMU does, keeps its script, and
+    /// gets this one once the lock is gone.
+    #[test]
+    fn a_kept_image_a_vm_has_open_keeps_its_script() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let i = small_installer();
+        let dir = refresh_dir("locked");
+        let path = dir.join("kept.img");
+        kept_image(&i, "#!/bin/sh\necho an earlier script\n", &path);
+        let before = std::fs::read(&path).unwrap();
+        let (disk, script_at) = layout_and_script(&i);
+        let mut vm = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "installer::tests::hold_a_lock_as_a_vm_does",
+                "--nocapture",
+            ])
+            .env("REIMS_UTIL_TEST_LOCK", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(vm.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("REIMS_UTIL_TEST_LOCKED") {
+            line.clear();
+            assert!(
+                out.read_line(&mut line).unwrap() > 0,
+                "the lock was not taken"
+            );
+        }
+        let held = refresh_script(&path, &disk, script_at).unwrap();
+        drop(vm.stdin.take());
+        assert!(vm.wait().unwrap().success());
+        assert_eq!(held, Refresh::InUse);
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "it was written while locked"
+        );
+        assert_eq!(
+            refresh_script(&path, &disk, script_at).unwrap(),
+            Refresh::Replaced
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

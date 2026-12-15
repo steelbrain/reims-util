@@ -15,7 +15,8 @@
 use super::Data;
 use anyhow::{Result, ensure};
 
-const BLOCK: u64 = 4096;
+/// The allocation block, in which each file starts.
+pub const BLOCK: u64 = 4096;
 const VOLUME_HEADER: u64 = 1024;
 /// The catalog's and the extents file's node size; the attributes file's is twice it, as
 /// newfs_hfs makes them.
@@ -452,7 +453,7 @@ fn thread(kind: u16, parent: u32, name: &[u16]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn be16(b: &[u8], at: usize) -> u16 {
@@ -497,7 +498,7 @@ mod tests {
 
     /// The files of a volume `make` wrote, read as macOS would: from the catalog's leaf
     /// through each file record's extent; and checks of the structures on the way.
-    fn list(v: &[u8]) -> Vec<(String, Vec<u8>)> {
+    pub(crate) fn list(v: &[u8]) -> Vec<(String, Vec<u8>)> {
         let h = &v[1024..1536];
         assert_eq!(&h[0..2], b"H+");
         assert_eq!(

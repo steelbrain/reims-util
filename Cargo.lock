@@ -927,6 +927,7 @@ dependencies = [
  "num-bigint",
  "plist",
  "ratatui",
+ "rustix",
  "ruzstd",
  "serde",
  "serde_json",

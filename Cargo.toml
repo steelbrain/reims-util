@@ -38,6 +38,11 @@ ureq = "3.4.2"
 # The OpenCore release (opencore/mod.rs): reading deflated entries only.
 zip = { version = "9.0.2", default-features = false, features = ["deflate-flate2"] }
 
+[target.'cfg(unix)'.dependencies]
+# The file lock that keeps a VM's QEMU and a script's replacement in a kept installer image
+# apart (installer.rs, open_exclusive), without unsafe code.
+rustix = { version = "1.1.5", features = ["fs"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 
