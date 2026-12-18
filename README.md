@@ -28,6 +28,17 @@ cargo install --locked --git https://github.com/steelbrain/reims-util
 
 Or, from a checkout, `cargo install --locked --path .`.
 
+Or download a build from [Releases](https://github.com/steelbrain/reims-util/releases), for
+Linux (x86-64 and arm64), macOS (Apple silicon) and Windows (x86-64). The latest release is the
+weekly one, built from master each Monday; the pre-releases are nightly builds, each deleted 7
+days after it's published. Each archive holds `reims-util`, and `SHA256SUMS` lists their hashes.
+The Linux builds need glibc 2.41 or later (Debian 13's). On macOS, after unpacking, remove the
+quarantine mark a browser gives a download, or macOS won't run it:
+`xattr -dr com.apple.quarantine reims-util-<version>-macos-arm64`.
+
+`reims-util --version` prints the version of the commit it's built from: its date in UTC and
+the start of its hash, `2026-12-15.fbf681d`, which is a release's name too.
+
 ## Make a VM with reims-ctl
 
 ```sh

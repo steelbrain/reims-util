@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- reims-util's builds for Linux (x86-64 and arm64), macOS (Apple silicon) and Windows (x86-64)
+  are published as GitHub releases: a nightly each day, a pre-release deleted 7 days after it is
+  published, and a weekly each Monday, the latest release.
 - `reims-util --version` prints the version of the commit it was built from, its committer date
   in UTC and the first 7 characters of its hash, as `2026-12-15.fbf681d`, instead of `0.1.0`. A
   build outside a git checkout prints `unversioned`.
