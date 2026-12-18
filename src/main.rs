@@ -4,6 +4,9 @@
 //! interface (tui.rs), in the terminal's lines rather than a full screen; each job is also a
 //! command (cli.rs).
 
+// The build script's, compiled here for its tests alone.
+#[cfg(test)]
+mod build_version;
 mod cache;
 mod chunklist;
 mod cli;

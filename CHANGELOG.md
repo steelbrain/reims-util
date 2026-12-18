@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `reims-util --version` prints the version of the commit it was built from, its committer date
+  in UTC and the first 7 characters of its hash, as `2026-12-15.fbf681d`, instead of `0.1.0`. A
+  build outside a git checkout prints `unversioned`.
 - An offline installer image already there gets this reims-util's `install-macos.sh` when
   `offline-installer` runs again and finds its package whole, so an image made before the fix
   below gets the fixed script without a new download. Only the image's Installer volume's

@@ -26,7 +26,8 @@ Downloads resume: run the same command again after an interruption.";
 #[derive(Parser)]
 #[command(
     name = "reims-util",
-    version,
+    // Its commit's (build.rs).
+    version = env!("REIMS_UTIL_VERSION"),
     about = "Make OpenCore boot images and OVMF for x86-64 macOS VMs, and macOS installers from \
              Apple's own files: online, or offline for one exact release",
     after_help = AFTER_HELP
