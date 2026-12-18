@@ -22,7 +22,8 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The files of the checkout at `root` whose change moves HEAD: its HEAD, the branch's ref HEAD
+/// The files of the checkout at `root` whose change moves HEAD: its HEAD and index (which a
+/// commit rewrites, where its branch's ref was packed and is a new file), the branch's ref HEAD
 /// names, and the packed refs, those that exist (Cargo runs a build script again at every build
 /// for a path that does not).
 #[cfg_attr(test, allow(dead_code))]
@@ -31,6 +32,7 @@ pub fn git_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Some(own) = dir(&["rev-parse", "--absolute-git-dir"]) {
         files.push(own.join("HEAD"));
+        files.push(own.join("index"));
     }
     if let Some(common) = dir(&["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
         if let Some(branch) = git(root, &["symbolic-ref", "-q", "HEAD"]) {
