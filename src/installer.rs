@@ -860,6 +860,12 @@ fi
 rm -f "$link"
 # As mist-cli does: the app's files can come out without the modes they need.
 chmod -R 755 "$app"
+# macOS 13's installer sets the flag restricted on the root of the volume it installs a package
+# onto, and every folder made there after takes it: the installed macOS's /Users, /Applications,
+# /Library and /Volumes, where System Integrity Protection then lets nobody make anything, not
+# even the first account's home folder. startosinstall lays macOS out on that volume, so the flag
+# goes first. Where it isn't set, as with the other releases, this changes nothing.
+chflags norestricted "$target" "$target/Applications" "$target/Library" 2>/dev/null || true
 echo "Starting $app; the VM restarts when it is ready"
 exec "$app/Contents/Resources/startosinstall" --agreetolicense --volume "$target"
 "#,
@@ -963,7 +969,8 @@ mod tests {
     /// its own directory: where the package's postinstall copies the package into the app (as
     /// macOS 12's and 26's do, through `<target>Applications`), and where it fails after placing
     /// the app (as Big Sur's does, needing zsh), the app gets the package as SharedSupport.dmg
-    /// and the script starts its startosinstall on the volume.
+    /// and the script starts its startosinstall on the volume, once the volume's root has lost the
+    /// flag `restricted`.
     #[test]
     fn install_script_runs_without_dirname_or_zsh() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -994,7 +1001,8 @@ mod tests {
 pkg=$2 target=$4
 app="$target/Applications/Install macOS Big Sur.app"
 mkdir -p "$app/Contents/Resources"
-printf '#!/bin/sh\necho "$@" > "%s/started"\n' "$target" > "$app/Contents/Resources/startosinstall"
+echo restricted > "$target/flag"
+printf '#!/bin/sh\necho "$@" > "%s/started"\ncat "%s/flag" > "%s/flag-then"\n' "$target" "$target" "$target" > "$app/Contents/Resources/startosinstall"
 chmod 755 "$app/Contents/Resources/startosinstall"
 if [ "$POSTINSTALL" = ok ]; then
     ss="${target}Applications/Install macOS Big Sur.app/Contents/SharedSupport"
@@ -1003,6 +1011,12 @@ if [ "$POSTINSTALL" = ok ]; then
 fi
 echo "Couldn't posix_spawn: error 2" >&2
 exit 1
+"#;
+        // The volume's flag `restricted`, which macOS 13's installer sets, is the file `flag` here,
+        // and this chflags clears it.
+        let chflags = r#"#!/bin/sh
+[ "$1" = norestricted ] || exit 1
+echo "norestricted $2" > "$2/flag"
 "#;
         for (n, (postinstall, by_name)) in [("ok", false), ("zsh", false), ("zsh", true)]
             .into_iter()
@@ -1024,12 +1038,11 @@ exit 1
             for t in tools {
                 symlink(tool(t), bin.join(t)).unwrap();
             }
-            std::fs::write(bin.join("installer"), installer).unwrap();
-            std::fs::set_permissions(
-                bin.join("installer"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
+            for (name, tool) in [("installer", installer), ("chflags", chflags)] {
+                std::fs::write(bin.join(name), tool).unwrap();
+                std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
             std::fs::write(here.join("install-macos.sh"), install_script(&i)).unwrap();
             std::fs::write(here.join(PACKAGE), "the package").unwrap();
             let mut sh = std::process::Command::new("/bin/sh");
@@ -1048,6 +1061,7 @@ exit 1
             let app = vol.join("Applications/Install macOS Big Sur.app");
             let dmg = std::fs::read_to_string(app.join("Contents/SharedSupport/SharedSupport.dmg"));
             let started = std::fs::read_to_string(vol.join("started"));
+            let flag = std::fs::read_to_string(vol.join("flag-then"));
             let link_left = root.join("UntitledApplications").symlink_metadata().is_ok();
             let _ = std::fs::remove_dir_all(&root);
             let case = format!("{postinstall}, by name {by_name}: {out:?}");
@@ -1059,6 +1073,11 @@ exit 1
                 "{case}"
             );
             assert!(!link_left, "{case}");
+            assert_eq!(
+                flag.ok().as_deref().map(str::trim),
+                Some(format!("norestricted {}", vol.display()).as_str()),
+                "{case}"
+            );
         }
     }
 
