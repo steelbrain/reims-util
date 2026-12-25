@@ -186,6 +186,18 @@ reims-ctl uses the image where it is, read-only, so it isn't copied again. Once 
 The script puts "Install macOS ….app" on the disk you erased and starts it; the VM restarts
 into the installer, and goes on from there as any macOS install does.
 
+### Downloading with a download manager
+
+An offline installer's package, the bulk of it, can come from a download manager:
+`--print-urls` prints where Apple serves it and its chunklist, and `--package FILE` copies the
+downloaded file into the image, checking each chunk against Apple's chunklist as it goes, and
+refuses a file that differs anywhere. The recovery image is still downloaded.
+
+```sh
+reims-util offline-installer 26.7.1 --print-urls
+reims-util offline-installer 26.7.1 --package ~/Downloads/InstallAssistant.pkg
+```
+
 ### Interrupted downloads
 
 An installer is written as a `.part` file next to where it ends up. If it stops, whether you

@@ -322,7 +322,7 @@ impl App {
                 self.spawn(
                     format!("{} offline installer", inst.label()),
                     move |r, tx| {
-                        let res = installer::offline_installer(&inst, &dir, r)
+                        let res = installer::offline_installer(&inst, &dir, None, r)
                             .map(|out| offline_lines(&out));
                         let _ = tx.send(Msg::Done(res.map_err(|e| format!("{e:#}"))));
                     },
