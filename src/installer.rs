@@ -972,6 +972,7 @@ mod tests {
     /// and the script starts its startosinstall on the volume, once the volume's root has lost the
     /// flag `restricted`.
     #[test]
+    #[cfg(unix)]
     fn install_script_runs_without_dirname_or_zsh() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let i = Installer {
@@ -1084,6 +1085,7 @@ echo "norestricted $2" > "$2/flag"
     /// Puts `tools` in `bin`, each running the system's tool only on absolute paths inside `root`
     /// once links are resolved, so a script that follows a link to / fails there instead of
     /// writing to the host's own folders.
+    #[cfg(unix)]
     fn guarded_tools(bin: &Path, root: &Path, tools: &[&str]) {
         use std::os::unix::fs::PermissionsExt;
         for t in tools {
@@ -1124,6 +1126,7 @@ exec '{real}' "$@"
     /// is not one, it says what /Volumes holds, with the command for each volume it can write
     /// to, and installs nothing.
     #[test]
+    #[cfg(unix)]
     fn install_script_picks_a_volume_it_can_install_onto() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         #[derive(Clone, Copy, PartialEq)]
@@ -1526,6 +1529,7 @@ cp "$pkg" "$ss/SharedSupport.dmg"
     /// REIMS_UTIL_TEST_LOCK naming a file, it holds a read lock on it, as a VM's QEMU holds
     /// locks on its images, until its stdin closes. Otherwise it does nothing.
     #[test]
+    #[cfg(unix)]
     fn hold_a_lock_as_a_vm_does() {
         let Some(path) = std::env::var_os("REIMS_UTIL_TEST_LOCK") else {
             return;
@@ -1540,6 +1544,7 @@ cp "$pkg" "$ss/SharedSupport.dmg"
     /// A kept image another process holds a lock on, as a VM's QEMU does, keeps its script, and
     /// gets this one once the lock is gone.
     #[test]
+    #[cfg(unix)]
     fn a_kept_image_a_vm_has_open_keeps_its_script() {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
