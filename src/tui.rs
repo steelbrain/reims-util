@@ -271,6 +271,7 @@ impl App {
                     text_picker: !form.toggle(7),
                     show_picker: form.toggle(8),
                     add_kext: Vec::new(),
+                    add_dir: Vec::new(),
                     _retired: 0,
                     no_ovmf: !form.toggle(3),
                     ovmf_dir: None,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `opencore --add-dir DIR[,DEST]` copies a folder onto the image's volume, as `DEST` (a path from
+  its root), for files to use from Recovery.
 - reims-util's builds for Linux (x86-64 and arm64), macOS (Apple silicon) and Windows (x86-64)
   are published as GitHub releases: a nightly each day, a pre-release deleted 7 days after it is
   published, and a weekly each Monday, the latest release.

@@ -118,6 +118,10 @@ pub struct OpencoreArgs {
     /// Repeat it for more: they load in the order given
     #[arg(long = "add-kext", value_name = "PATH[,MIN[,MAX]]", value_parser = added::parse)]
     pub add_kext: Vec<added::Spec>,
+    /// Copy a folder onto the image, as DEST, a path from the volume's root (by default the
+    /// folder's own name), such as scripts to run from Recovery. Repeat it for more
+    #[arg(long = "add-dir", value_name = "DIR[,DEST]", value_parser = opencore::parse_dir)]
+    pub add_dir: Vec<opencore::AddDir>,
     /// Accepted and ignored: --no-apv-arm64-port and --no-video, whose kexts images no longer
     /// carry
     #[arg(
@@ -366,6 +370,7 @@ pub fn opencore_options(a: &OpencoreArgs) -> Result<opencore::Options> {
             show_picker: a.show_picker,
         },
         add_kexts: a.add_kext.clone(),
+        add_dirs: a.add_dir.clone(),
         ovmf_dir,
     })
 }

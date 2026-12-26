@@ -1,8 +1,9 @@
 //! The OpenCore boot image: a 128 MiB GPT disk whose EFI system partition holds a pinned
 //! OpenCore release, the drivers and ACPI table a VM needs, the picker's icons and the boot chime
 //! from a pinned commit of OcBinaryData, the kexts given with `--add-kext` (added.rs), and a
-//! `config.plist` made for a q35 VM (config.rs) with an SMBIOS identity of its own (smbios.rs).
-//! OVMF goes beside it (ovmf.rs), where reims-ctl looks for it.
+//! `config.plist` made for a q35 VM (config.rs) with an SMBIOS identity of its own (smbios.rs),
+//! and any folders given with `--add-dir`. OVMF goes beside it (ovmf.rs), where reims-ctl looks
+//! for it.
 
 pub mod acpi;
 pub mod added;
@@ -52,6 +53,8 @@ pub struct Options {
     pub config: config::Options,
     /// Kexts to load, in this order.
     pub add_kexts: Vec<added::Spec>,
+    /// Folders copied onto the volume.
+    pub add_dirs: Vec<AddDir>,
     /// Where OVMF's files go, or None to write none.
     pub ovmf_dir: Option<PathBuf>,
 }
@@ -89,6 +92,15 @@ pub fn build(o: &Options, r: &dyn Reporter) -> Result<Outputs> {
         }
         kext_names.push(k.bundle);
     }
+    for d in &o.add_dirs {
+        files.extend(dir_files(d)?);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (p, _) in &files {
+        if !seen.insert(p.to_ascii_lowercase()) {
+            bail!("{p} is on the image twice: an --add-dir folder holds a file the image has");
+        }
+    }
     let files: Vec<(String, Data)> = files
         .into_iter()
         .map(|(p, d)| (p, Data::Bytes(d)))
@@ -118,6 +130,69 @@ pub fn build(o: &Options, r: &dyn Reporter) -> Result<Outputs> {
         kexts: kext_names,
         ovmf,
     })
+}
+
+/// A folder `--add-dir` copies onto the image: `src`, as the folder `dest` at the volume's root.
+#[derive(Clone, Debug)]
+pub struct AddDir {
+    pub src: PathBuf,
+    pub dest: String,
+}
+
+/// `DIR[,DEST]`, DEST being a relative path on the volume, by default DIR's own name.
+pub fn parse_dir(s: &str) -> Result<AddDir, String> {
+    let (src, dest) = match s.rsplit_once(',') {
+        Some((src, dest)) => (src, Some(dest)),
+        None => (s, None),
+    };
+    let src = PathBuf::from(src);
+    let dest = match dest {
+        Some(d) => d.replace('\\', "/").trim_matches('/').to_string(),
+        None => src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{s:?} names no folder"))?
+            .to_string(),
+    };
+    if dest.is_empty()
+        || dest
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err(format!("{dest:?} is no folder on the volume"));
+    }
+    Ok(AddDir { src, dest })
+}
+
+/// The files under `d.src`, at their places under `d.dest`, in name order.
+fn dir_files(d: &AddDir) -> Result<Vec<(String, Vec<u8>)>> {
+    fn walk(dir: &Path, at: &str, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+        let mut entries = std::fs::read_dir(dir)
+            .with_context(|| format!("read {}", dir.display()))?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name();
+            let name = name
+                .to_str()
+                .with_context(|| format!("{} is not UTF-8", e.path().display()))?;
+            let path = format!("{at}/{name}");
+            if e.file_type()?.is_dir() {
+                walk(&e.path(), &path, out)?;
+            } else {
+                let data = std::fs::read(e.path())
+                    .with_context(|| format!("read {}", e.path().display()))?;
+                out.push((path, data));
+            }
+        }
+        Ok(())
+    }
+    if !d.src.is_dir() {
+        bail!("{} is not a folder", d.src.display());
+    }
+    let mut out = Vec::new();
+    walk(&d.src, &d.dest, &mut out)?;
+    Ok(out)
 }
 
 /// The partition's files, from the release's X64 tree, and the made config.plist and ACPI table.
@@ -254,5 +329,30 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn added_folders_keep_their_tree_in_name_order() {
+        let root = std::env::temp_dir().join(format!("reims-util-add-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tools/sub")).unwrap();
+        std::fs::write(root.join("tools/b.sh"), b"b").unwrap();
+        std::fs::write(root.join("tools/a.sh"), b"a").unwrap();
+        std::fs::write(root.join("tools/sub/c.plist"), b"c").unwrap();
+        let src = root.join("tools");
+        let d = parse_dir(src.to_str().unwrap()).unwrap();
+        assert_eq!(d.dest, "tools");
+        let names: Vec<_> = dir_files(&d).unwrap().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(names, ["tools/a.sh", "tools/b.sh", "tools/sub/c.plist"]);
+        let d = parse_dir(&format!("{},VM/Setup/", src.display())).unwrap();
+        assert_eq!(d.dest, "VM/Setup");
+        assert_eq!(dir_files(&d).unwrap()[0].0, "VM/Setup/a.sh");
+        for bad in ["x,", "x,../y", "x,a//b", "x,."] {
+            assert!(parse_dir(bad).is_err(), "{bad}");
+        }
+        assert!(
+            dir_files(&parse_dir(&format!("{},t", root.join("none").display())).unwrap()).is_err()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
