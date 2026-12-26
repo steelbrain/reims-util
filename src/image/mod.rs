@@ -128,10 +128,23 @@ impl Disk {
     }
 }
 
+/// A GPT disk's own GUID and its first partition's, in on-disk form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ids {
+    pub disk: [u8; 16],
+    pub partition: [u8; 16],
+}
+
 /// A disk of `size` bytes with an EFI system partition from 1 MiB to the end, formatted FAT32
 /// (fat32.rs; FAT32 needs 65525 clusters at least, 32 MiB of 512-byte ones), holding `files` at
-/// their slash-separated paths; a path ending in `/` is an empty folder.
-pub fn esp_disk(size: u64, label: &str, files: &[(String, Data)]) -> Result<Disk> {
+/// their slash-separated paths; a path ending in `/` is an empty folder. The disk and the
+/// partition get the GUIDs `ids` gives, or new ones.
+pub fn esp_disk(
+    size: u64,
+    label: &str,
+    files: &[(String, Data)],
+    ids: Option<Ids>,
+) -> Result<Disk> {
     if size < 40 << 20 || !size.is_multiple_of(gpt::SECTOR) {
         bail!("an EFI system partition disk needs 40 MiB at least, in whole sectors");
     }
@@ -146,12 +159,19 @@ pub fn esp_disk(size: u64, label: &str, files: &[(String, Data)]) -> Result<Disk
         files,
         fat32::dos_time(std::time::SystemTime::now()),
     )?;
+    let ids = match ids {
+        Some(ids) => ids,
+        None => Ids {
+            disk: gpt::random_guid()?,
+            partition: gpt::random_guid()?,
+        },
+    };
     let mut pieces = gpt::table(
         sectors,
-        gpt::random_guid()?,
+        ids.disk,
         &[gpt::Partition {
             type_guid: gpt::ESP_TYPE,
-            guid: gpt::random_guid()?,
+            guid: ids.partition,
             first_lba: first,
             last_lba: last,
             name: "EFI System Partition",
@@ -241,6 +261,36 @@ fn serial() -> Result<u32> {
     Ok(u32::from_le_bytes(s))
 }
 
+/// The GUIDs of the GPT disk an image `path` in `format` already holds, so the image made again
+/// can keep them: firmware boot entries name the partition they boot from by its GUID, and with
+/// a new one an entry points at nothing (VMware's firmware then boots the next entry, macOS on
+/// the VM's own disk, without OpenCore). None where there is no such image, or it holds no GPT
+/// disk; a qcow2 image's first cluster is read where it is stored uncompressed.
+pub fn existing_ids(path: &Path, format: Format) -> Option<Ids> {
+    use std::io::Read;
+    let mut f = File::open(path).ok()?;
+    // The primary header (LBA 1) and the first entry of its table, which starts at LBA 2 on
+    // the disks made here, read where the image keeps byte 0 of the disk.
+    let base = match format {
+        Format::Qcow2 => qcow2::first_cluster(&mut f)?,
+        Format::Raw => 0,
+    };
+    let mut head = vec![0u8; 3 * gpt::SECTOR as usize];
+    f.seek(SeekFrom::Start(base)).ok()?;
+    f.read_exact(&mut head).ok()?;
+    let h = &head[gpt::SECTOR as usize..2 * gpt::SECTOR as usize];
+    let entries = u64::from_le_bytes(h[72..80].try_into().ok()?);
+    if &h[0..8] != b"EFI PART" || entries != 2 {
+        return None;
+    }
+    let e = &head[2 * gpt::SECTOR as usize..];
+    let ids = Ids {
+        disk: h[56..72].try_into().ok()?,
+        partition: e[16..32].try_into().ok()?,
+    };
+    (ids.disk != [0; 16] && ids.partition != [0; 16]).then_some(ids)
+}
+
 /// Writes `disk` to `path` in `format`, through a `.part` file renamed over it. A raw image is
 /// sparse where the disk is zero.
 pub fn write(disk: &Disk, path: &Path, format: Format) -> Result<()> {
@@ -304,7 +354,7 @@ mod tests {
             "EFI/OC/config.plist".to_string(),
             Data::Bytes(vec![7u8; 5000]),
         )];
-        let disk = esp_disk(64 << 20, "OPENCORE", &files)
+        let disk = esp_disk(64 << 20, "OPENCORE", &files, None)
             .unwrap()
             .to_bytes()
             .unwrap();
@@ -313,6 +363,30 @@ mod tests {
         assert_eq!(&disk[vol + 82..vol + 90], b"FAT32   ");
         // The volume's hidden sectors are where the partition starts.
         assert_eq!(&disk[vol + 28..vol + 32], &2048u32.to_le_bytes());
+    }
+
+    #[test]
+    fn an_image_made_again_keeps_its_guids() {
+        let dir = std::env::temp_dir().join(format!("reims-util-ids-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = vec![("EFI/OC/a".to_string(), Data::Bytes(vec![1u8; 100]))];
+        for name in ["d.img", "d.qcow2"] {
+            let path = dir.join(name);
+            let format = Format::for_path(&path);
+            assert_eq!(existing_ids(&path, format), None, "{name}");
+            let disk = esp_disk(64 << 20, "OPENCORE", &files, None).unwrap();
+            write(&disk, &path, format).unwrap();
+            let ids = existing_ids(&path, format).expect(name);
+            let bytes = disk.to_bytes().unwrap();
+            assert_eq!(&bytes[512 + 56..512 + 72], &ids.disk, "{name}");
+            assert_eq!(&bytes[1024 + 16..1024 + 32], &ids.partition, "{name}");
+            let again = esp_disk(64 << 20, "OPENCORE", &files, Some(ids)).unwrap();
+            write(&again, &path, format).unwrap();
+            assert_eq!(existing_ids(&path, format), Some(ids), "{name}");
+        }
+        std::fs::write(dir.join("x.img"), vec![0u8; 4096]).unwrap();
+        assert_eq!(existing_ids(&dir.join("x.img"), Format::Raw), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! table; an L2 table for each 512 MiB of the disk that has data; the data clusters. Every
 //! cluster is used once, so its refcount is 1 and every L1 and L2 entry carries QCOW_OFLAG_COPIED.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 
 const CLUSTER_BITS: u32 = 16;
 const CLUSTER: u64 = 1 << CLUSTER_BITS;
@@ -16,6 +16,34 @@ const L2_ENTRIES: u64 = CLUSTER / 8;
 const REFCOUNTS_PER_BLOCK: u64 = CLUSTER * 8 / (1 << REFCOUNT_ORDER);
 const COPIED: u64 = 1 << 63;
 const HEADER_LENGTH: u32 = 104;
+
+/// Where an image `f` stores the disk's first cluster: from its header, L1 table and first L2
+/// table, as any qcow2 image of version 2 or 3 lays them out, or None where the cluster is not
+/// allocated, compressed, or the file is no qcow2 image.
+pub fn first_cluster(f: &mut (impl Read + Seek)) -> Option<u64> {
+    const OFFSET: u64 = 0x00ff_ffff_ffff_fe00;
+    const COMPRESSED: u64 = 1 << 62;
+    let mut header = [0u8; 48];
+    f.seek(SeekFrom::Start(0)).ok()?;
+    f.read_exact(&mut header).ok()?;
+    let be32 = |at: usize| u32::from_be_bytes(header[at..at + 4].try_into().unwrap_or_default());
+    if &header[0..4] != b"QFI\xfb" || !(2..=3).contains(&be32(4)) || be32(36) == 0 {
+        return None;
+    }
+    let mut entry = |at: u64| -> Option<u64> {
+        let mut e = [0u8; 8];
+        f.seek(SeekFrom::Start(at)).ok()?;
+        f.read_exact(&mut e).ok()?;
+        Some(u64::from_be_bytes(e))
+    };
+    let l1 = u64::from_be_bytes(header[40..48].try_into().ok()?);
+    let l2 = entry(l1)? & OFFSET;
+    if l2 == 0 {
+        return None;
+    }
+    let cluster = entry(l2)?;
+    (cluster & COMPRESSED == 0 && cluster & OFFSET != 0).then_some(cluster & OFFSET)
+}
 
 pub fn write(disk: &[u8], out: &mut impl Write) -> std::io::Result<()> {
     let size = disk.len() as u64;
