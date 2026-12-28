@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A download that breaks off (a response cut short, a failed request, a 5xx, a damaged chunk)
+  counts against the address its connection was on, and new connections go to the host's other
+  addresses first. In China some of the nodes Apple's CDN gives out end every response to a
+  recovery image early, while others send it whole.
 - Installers download over 4 connections at once (`--connections N`, 1 to 16; 1 downloads in
   order on one, as before). Each connection fetches a run of the file's chunks and checks each
   chunk against Apple's chunklist as it completes; a connection whose run is done takes the

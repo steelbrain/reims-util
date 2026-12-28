@@ -11,12 +11,14 @@
 //! A response that ends early leaves what it sent of its chunk with the connection, and the next
 //! request asks for the rest of that chunk: a network that cuts every connection off before a
 //! chunk's end still gets each chunk through, a piece at a time. A request that brings any byte
-//! counts as no failure, as on the sequential path ([`http::MAX_FAILURES`]).
+//! counts as no failure, as on the sequential path ([`http::MAX_FAILURES`]). A response that
+//! breaks off counts against its node, as there ([`nodes`]).
 //!
 //! What a previous run left is checked first, chunk by chunk, wherever it is in the file (a
 //! parallel download fills its file out of order), and only the chunks that fail are fetched.
 
 use crate::http::{self, Download, Headers, SEGMENT, SEGMENT_BUDGET};
+use crate::nodes;
 use crate::progress::{self, Reporter};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -391,6 +393,7 @@ fn fetch(
         let resp = match cfg.build().call() {
             Ok(resp) => resp,
             Err(e) => {
+                nodes::cut_off(r);
                 wait(s, &mut failures, tries, &format!("{e}"), url, r)?;
                 continue;
             }
@@ -419,6 +422,7 @@ fn fetch(
                 return Ok(());
             }
             status @ (408 | 429 | 500..=599) => {
+                nodes::cut_off(r);
                 wait(s, &mut failures, tries, &format!("HTTP {status}"), url, r)?;
                 continue;
             }
@@ -443,6 +447,7 @@ fn fetch(
                 match io::Read::read(&mut body, &mut buf[..want]) {
                     Ok(0) => {
                         // Ended early: the next request goes on from where this one stopped.
+                        nodes::cut_off(r);
                         if received {
                             failures = 0;
                         } else {
@@ -456,6 +461,9 @@ fn fetch(
                     }
                     Err(e) => {
                         // A request on a slow connection ends this way when its time is up.
+                        if !(received && nodes::timed_out(&e)) {
+                            nodes::cut_off(r);
+                        }
                         if received {
                             failures = 0;
                         } else {
@@ -468,6 +476,7 @@ fn fetch(
             // Whole: checked, then written; a damaged one is fetched again from its start.
             held = None;
             if Sha256::digest(&chunk)[..] != s.chunks[c].1[..] {
+                nodes::cut_off(r);
                 if s.bad_chunks.fetch_add(1, Ordering::SeqCst) >= 3 {
                     bail!("{url} keeps arriving damaged");
                 }
@@ -518,9 +527,13 @@ mod tests {
     use crate::http::Dest;
     use crate::progress::Event;
     use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::PathBuf;
     use std::sync::Arc;
+    use ureq::config::Config;
+    use ureq::http::Uri;
+    use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::transport::NextTimeout;
 
     struct Notes(Mutex<Vec<String>>);
 
@@ -563,19 +576,7 @@ mod tests {
             let mut corrupted = false;
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut range = None;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                        let (a, b) = v.trim().split_once('-').unwrap();
-                        range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
-                    }
-                }
-                let (a, b) = range.unwrap();
+                let (a, b) = range_asked(&stream);
                 let mut body = data[a..=b].to_vec();
                 if let Some(chunk) = damage
                     && !corrupted
@@ -599,6 +600,83 @@ mod tests {
             }
         });
         (url, sent)
+    }
+
+    /// The range a request asks for, from its headers.
+    fn range_asked(stream: &TcpStream) -> (usize, usize) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut range = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                let (a, b) = v.trim().split_once('-').unwrap();
+                range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+            }
+        }
+        range.unwrap()
+    }
+
+    /// A CDN node that breaks every response off: it sends the headers of a file `len` bytes long
+    /// and closes the connection before the body. Returns its address and how many requests it
+    /// had.
+    fn breaks_off(len: usize) -> (SocketAddr, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicU64::new(0));
+        let counter = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (a, b) = range_asked(&stream);
+                counter.fetch_add(1, Ordering::SeqCst);
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{len}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    b - a + 1
+                );
+                let _ = stream.write_all(head.as_bytes());
+            }
+        });
+        (addr, requests)
+    }
+
+    /// Resolves every name to the same addresses, as a CDN's name to its nodes.
+    #[derive(Debug)]
+    struct Fixed(Vec<SocketAddr>);
+
+    impl Resolver for Fixed {
+        fn resolve(
+            &self,
+            _: &Uri,
+            _: &Config,
+            _: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let mut addrs = self.empty();
+            for a in &self.0 {
+                addrs.push(*a);
+            }
+            Ok(addrs)
+        }
+    }
+
+    /// An agent for a name that resolves to a node that breaks every response off, then to one
+    /// that serves `data`. Returns it and how many requests the bad node had.
+    fn bad_node_first(data: Arc<Vec<u8>>) -> (Agent, Arc<AtomicU64>) {
+        let (bad, requests) = breaks_off(data.len());
+        let (good, _) = serve_with(data, None, |_, len| len);
+        let good = good
+            .trim_start_matches("http://")
+            .trim_end_matches("/file")
+            .parse()
+            .unwrap();
+        let config = Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .build();
+        (nodes::agent(config, Fixed(vec![bad, good])), requests)
     }
 
     fn fixture(chunks: usize, chunk: usize) -> (Arc<Vec<u8>>, Chunklist) {
@@ -704,6 +782,45 @@ mod tests {
             "sent {sent} of {}",
             data.len()
         );
+    }
+
+    #[test]
+    fn moves_off_a_node_that_breaks_every_response_off() {
+        let chunk = 64 << 10;
+        let (data, list) = fixture(16, chunk);
+        let (agent, bad) = bad_node_first(data.clone());
+        let dest = temp("nodes.bin");
+        let _ = std::fs::remove_file(&dest);
+        CONNECTIONS.store(4, Ordering::SeqCst);
+        let notes = Notes(Mutex::new(Vec::new()));
+        let mut d = Download::new("http://cdn.invalid/file", "test".into());
+        d.size = Some(data.len() as u64);
+        let mut check = ChunkCheck::new(list);
+        http::download(&agent, d, Dest::File(&dest), &mut check, &notes).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+        // Each connection's first request can go to the bad node before one has broken off
+        // there; none after.
+        let bad = bad.load(Ordering::SeqCst);
+        assert!((1..=4).contains(&bad), "{bad} requests to the bad node");
+        let notes = notes.0.lock().unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("broke the download off")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn moves_off_a_node_on_one_connection() {
+        let (data, _) = fixture(8, 64 << 10);
+        let (agent, bad) = bad_node_first(data.clone());
+        let dest = temp("nodes-one.bin");
+        let _ = std::fs::remove_file(&dest);
+        let notes = Notes(Mutex::new(Vec::new()));
+        let mut d = Download::new("http://cdn.invalid/file", "test".into());
+        d.size = Some(data.len() as u64);
+        http::download(&agent, d, Dest::File(&dest), &mut http::NoCheck, &notes).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+        assert_eq!(bad.load(Ordering::SeqCst), 1);
     }
 
     #[test]

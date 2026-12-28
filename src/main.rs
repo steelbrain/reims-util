@@ -13,6 +13,7 @@ mod cli;
 mod http;
 mod image;
 mod installer;
+mod nodes;
 mod opencore;
 mod ovmf;
 mod parallel;
