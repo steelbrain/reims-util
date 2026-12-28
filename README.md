@@ -186,6 +186,11 @@ reims-ctl uses the image where it is, read-only, so it isn't copied again. Once 
 The script puts "Install macOS ….app" on the disk you erased and starts it; the VM restarts
 into the installer, and goes on from there as any macOS install does.
 
+### Proxies
+
+reims-util takes the proxy from `HTTPS_PROXY` (or `ALL_PROXY`, `HTTP_PROXY`), and on Windows from
+the proxy set in Windows when none of those is set. It does not read a PAC script.
+
 ### Interrupted downloads
 
 An installer is written as a `.part` file next to where it ends up. If it stops, whether you
