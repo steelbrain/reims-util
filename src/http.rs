@@ -9,7 +9,11 @@
 //! connection fails within [`SEGMENT_BUDGET`] and the download goes on from its last byte, on a
 //! new connection. Apple's and GitHub's servers, and
 //! the Arch Linux archive, all answer ranges.
+//!
+//! A file checked against a chunklist downloads over several connections at once instead
+//! ([`crate::parallel`]), each chunk checked as it completes.
 
+use crate::parallel;
 use crate::progress::{self, Reporter};
 use anyhow::{Context, Result, bail};
 use std::fs::{File, OpenOptions};
@@ -93,6 +97,11 @@ pub trait Check {
     fn restart_at(&mut self, offset: u64);
     /// Every byte is in: the whole file is good.
     fn finish(&mut self) -> Result<()>;
+    /// Each chunk's size and SHA-256, in order, when the check has them: the download can then
+    /// fetch the chunks over several connections and check each on its own.
+    fn chunks(&self) -> Option<&[(u32, [u8; 32])]> {
+        None
+    }
 }
 
 /// Checks nothing as the bytes arrive (a pinned file's hash is checked once it is complete).
@@ -207,6 +216,35 @@ pub fn download(
         }
         Ok(())
     };
+    if let Some(chunks) = check.chunks().map(<[_]>::to_vec)
+        && parallel::connections() > 1
+    {
+        let total: u64 = chunks.iter().map(|(size, _)| *size as u64).sum();
+        if d.size.is_some_and(|s| s != total) {
+            bail!("{} is not the size its chunklist gives", d.url);
+        }
+        if part.is_some() && existing != total {
+            // A file of its own is filled out of order: it gets its whole length now.
+            file.set_len(total)?;
+        }
+        match parallel::download(agent, &mut d, file, base, existing.min(total), &chunks, r) {
+            Ok(()) => {
+                check.restart_at(total);
+                check.finish()?;
+                if let Some((part, dest)) = &part {
+                    file.sync_all()?;
+                    std::fs::rename(part, dest).with_context(|| {
+                        format!("rename {} to {}", part.display(), dest.display())
+                    })?;
+                }
+                return Ok(());
+            }
+            Err(e) if e.is::<parallel::NoRanges>() => {
+                r.note("The server does not answer ranges: downloading on one connection");
+            }
+            Err(e) => return Err(e),
+        }
+    }
     r.step(&d.step);
     let mut have = if existing > 0 {
         let good = check.resume(file, base, existing, r)?;
@@ -413,7 +451,7 @@ fn retry_or_fail(
 }
 
 /// "bytes 100-199/1000" as (100, Some(1000)); "bytes 100-199/*" as (100, None).
-fn content_range(v: &str) -> Option<(u64, Option<u64>)> {
+pub(crate) fn content_range(v: &str) -> Option<(u64, Option<u64>)> {
     let v = v.trim().strip_prefix("bytes")?.trim();
     let (range, total) = v.split_once('/')?;
     let (start, _) = range.split_once('-')?;

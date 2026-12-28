@@ -186,6 +186,13 @@ reims-ctl uses the image where it is, read-only, so it isn't copied again. Once 
 The script puts "Install macOS ….app" on the disk you erased and starts it; the VM restarts
 into the installer, and goes on from there as any macOS install does.
 
+### Faster downloads
+
+An installer downloads over 4 connections at once, each fetching its own chunks of the file and
+checking each against Apple's chunklist as it arrives; when one finishes its share, it takes half
+of what another has left. `--connections N` changes how many (1 to 16), and `--connections 1`
+downloads in order on one.
+
 ### Interrupted downloads
 
 An installer is written as a `.part` file next to where it ends up. If it stops, whether you
