@@ -451,6 +451,15 @@ pub fn download(
     Ok(())
 }
 
+/// The note of a failed request: `<why>: trying again in 2 s`. reims-ctl looks for it, to stop at
+/// the first one on a computer with no network.
+pub(crate) fn trying_again(why: &str, wait: Duration) -> String {
+    format!(
+        "{why}: trying again in {}",
+        progress::duration(wait.as_secs())
+    )
+}
+
 fn retry_or_fail(
     failures: &mut u32,
     tries: u32,
@@ -462,10 +471,7 @@ fn retry_or_fail(
         bail!("{url}: {why} (gave up after {tries} tries; run again to resume)");
     }
     let wait = Duration::from_secs((1u64 << (*failures).min(5)).min(30));
-    r.note(&format!(
-        "{why}: trying again in {}",
-        progress::duration(wait.as_secs())
-    ));
+    r.note(&trying_again(why, wait));
     let until = std::time::Instant::now() + wait;
     while std::time::Instant::now() < until {
         progress::check(r)?;

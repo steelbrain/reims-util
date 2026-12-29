@@ -81,6 +81,10 @@ struct Shared<'a> {
     headers: RwLock<Headers>,
     /// Bytes in the file that passed their check.
     good: AtomicU64,
+    /// Those, and what has arrived of the chunks the connections are on: what the progress shows.
+    arrived: AtomicU64,
+    /// The most failed requests in a row that a note told of, since bytes last arrived.
+    noted: AtomicU32,
     stop: AtomicBool,
     /// The server refused the headers (401, 403): the round ends for new ones.
     refused: AtomicBool,
@@ -280,6 +284,8 @@ pub fn download(
         // The download keeps its own: it goes on with them on one connection ([`NoRanges`]).
         headers: RwLock::new(d.headers.clone()),
         good: AtomicU64::new(good),
+        arrived: AtomicU64::new(good),
+        noted: AtomicU32::new(0),
         stop: AtomicBool::new(false),
         refused: AtomicBool::new(false),
         bad_chunks: AtomicU32::new(0),
@@ -291,6 +297,8 @@ pub fn download(
 
     let mut refreshes = 0;
     let mut refreshed_at = good;
+    let mut shown = good;
+    r.progress(shown, Some(total));
     loop {
         std::thread::scope(|s| {
             for me in 0..n {
@@ -319,13 +327,22 @@ pub fn download(
                     break;
                 }
                 if last.elapsed() >= Duration::from_millis(200) {
-                    r.progress(shared.good.load(Ordering::Relaxed), Some(total));
+                    // Never back, where a chunk is fetched again, nor full before the last is
+                    // checked.
+                    shown = shown
+                        .max(shared.arrived.load(Ordering::Relaxed))
+                        .min(total - 1);
+                    r.progress(shown, Some(total));
                     last = Instant::now();
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
-        r.progress(shared.good.load(Ordering::Relaxed), Some(total));
+        let now = shared.good.load(Ordering::Relaxed);
+        shared.arrived.store(now, Ordering::Relaxed);
+        if now == total {
+            r.progress(total, Some(total));
+        }
         if let Some(e) = shared
             .error
             .lock()
@@ -340,7 +357,6 @@ pub fn download(
         if shared.refused.swap(false, Ordering::SeqCst) {
             // Headers that ran out once chunks came with them (a token's hour is over) are no
             // refusal in a row.
-            let now = shared.good.load(Ordering::Relaxed);
             refreshes = if now > refreshed_at { 1 } else { refreshes + 1 };
             refreshed_at = now;
             let Some(refresh) = d.refresh.as_mut() else {
@@ -434,6 +450,9 @@ fn fetch(
         }
         // Where an earlier response on this chunk stopped, or its start.
         if held != Some(run.next) {
+            if held.is_some() {
+                s.arrived.fetch_sub(chunk.len() as u64, Ordering::Relaxed);
+            }
             chunk.clear();
             held = None;
         }
@@ -521,6 +540,8 @@ fn fetch(
                     }
                     Ok(n) => {
                         chunk.extend_from_slice(&buf[..n]);
+                        s.arrived.fetch_add(n as u64, Ordering::Relaxed);
+                        s.noted.store(0, Ordering::Relaxed);
                         received = true;
                     }
                     Err(e) => {
@@ -540,6 +561,7 @@ fn fetch(
             // Whole: checked, then written; a damaged one is fetched again from its start.
             held = None;
             if Sha256::digest(&chunk)[..] != s.chunks[c].1[..] {
+                s.arrived.fetch_sub(size as u64, Ordering::Relaxed);
                 nodes::cut_off(r);
                 if s.bad_chunks.fetch_add(1, Ordering::SeqCst) >= 3 {
                     bail!("{url} keeps arriving damaged");
@@ -563,7 +585,9 @@ fn fetch(
     }
 }
 
-/// After a failed request: gives up past `tries` failures in a row, or waits before the next.
+/// After a failed request: gives up past `tries` failures in a row, or waits before the next. A
+/// note says so, as on the sequential path, where reims-ctl reads it to tell a computer with no
+/// network; where every connection fails, the first to fail so often in a row speaks for them.
 fn wait(
     s: &Shared,
     failures: &mut u32,
@@ -580,6 +604,9 @@ fn wait(
         .into());
     }
     let wait = Duration::from_secs((1u64 << (*failures).min(5)).min(30));
+    if s.noted.fetch_max(*failures, Ordering::Relaxed) < *failures {
+        r.note(&http::trying_again(why, wait));
+    }
     let until = Instant::now() + wait;
     while Instant::now() < until && !s.stop.load(Ordering::SeqCst) && !r.cancelled() {
         std::thread::sleep(Duration::from_millis(100));
@@ -1027,6 +1054,10 @@ mod tests {
             "{e:#}"
         );
         assert!(!dest.exists());
+        // Told once, not by each connection, in the words reims-ctl looks for.
+        let notes = notes.0.lock().unwrap();
+        let again: Vec<_> = notes.iter().filter(|n| n.contains("again in")).collect();
+        assert_eq!(again, ["HTTP 503: trying again in 2 s"], "{notes:?}");
     }
 
     #[test]
