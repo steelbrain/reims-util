@@ -12,7 +12,11 @@
 //!
 //! A file checked against a chunklist downloads over several connections at once instead
 //! ([`crate::parallel`]), each chunk checked as it completes.
+//!
+//! A request that breaks off counts against the address it went to, and the next connections go
+//! to the host's other addresses first ([`crate::nodes`]).
 
+use crate::nodes;
 use crate::parallel;
 use crate::progress::{self, Reporter};
 use anyhow::{Context, Result, bail};
@@ -21,6 +25,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use ureq::Agent;
+use ureq::unversioned::resolver::DefaultResolver;
 
 /// The most each request asks for.
 pub const SEGMENT: u64 = 64 << 20;
@@ -34,13 +39,13 @@ pub const MAX_FAILURES: u32 = 10;
 pub type Headers = Vec<(String, String)>;
 
 pub fn agent() -> Agent {
-    Agent::config_builder()
+    let config = Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .user_agent(concat!("reims-util/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+        .build();
+    nodes::agent(config, DefaultResolver::default())
 }
 
 /// A whole small response: a catalog, a chunklist, a release's manifest.
@@ -64,6 +69,7 @@ pub fn get(agent: &Agent, url: &str, headers: &Headers, limit: u64) -> Result<Ve
         match attempt {
             Ok(v) => return Ok(v),
             Err(e) if failures < 3 && retryable(&e) => {
+                nodes::strike();
                 failures += 1;
                 std::thread::sleep(Duration::from_secs(1 << failures));
             }
@@ -291,6 +297,7 @@ pub fn download(
         let resp = match cfg.build().call() {
             Ok(resp) => resp,
             Err(e) => {
+                nodes::cut_off(r);
                 failures += 1;
                 retry_or_fail(&mut failures, d.tries, &format!("{e}"), &d.url, r)?;
                 continue;
@@ -357,6 +364,7 @@ pub fn download(
                 continue;
             }
             408 | 429 | 500..=599 => {
+                nodes::cut_off(r);
                 failures += 1;
                 retry_or_fail(&mut failures, d.tries, &format!("HTTP {status}"), &d.url, r)?;
                 continue;
@@ -373,10 +381,19 @@ pub fn download(
                 return Err(progress::Cancelled.into());
             }
             let n = match body.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    if have <= end && total.is_some_and(|t| have < t) {
+                        // Ended before its range did.
+                        nodes::cut_off(r);
+                    }
+                    break;
+                }
                 Ok(n) => n,
                 Err(e) => {
                     file.flush()?;
+                    if !(have > start && nodes::timed_out(&e)) {
+                        nodes::cut_off(r);
+                    }
                     if have > start {
                         // Cut off partway, which is how a request on a slow connection ends
                         // when its time is up: the next one goes on from here.
@@ -394,6 +411,7 @@ pub fn download(
             };
             file.write_all(data).context("write the download")?;
             if let Err(good) = check.feed(data) {
+                nodes::cut_off(r);
                 bad_chunks += 1;
                 if bad_chunks > 3 {
                     bail!("{} keeps arriving damaged", d.url);
