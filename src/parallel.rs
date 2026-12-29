@@ -888,6 +888,34 @@ mod tests {
     }
 
     #[test]
+    fn fills_its_place_in_an_image_and_nothing_else() {
+        let chunk = 64 << 10;
+        let (data, list) = fixture(8, chunk);
+        let (url, sent) = serve_with(data.clone(), None, |_, len| len);
+        let path = temp("image.bin");
+        // An earlier run put two chunks in the place; what lies around it is another's.
+        let (before, after) = (vec![7u8; 5000], vec![9u8; 3000]);
+        let mut place = vec![0u8; data.len()];
+        for i in [1, 6] {
+            place[i * chunk..(i + 1) * chunk].copy_from_slice(&data[i * chunk..(i + 1) * chunk]);
+        }
+        std::fs::write(&path, [&before[..], &place, &after].concat()).unwrap();
+        let mut file = File::options().read(true).write(true).open(&path).unwrap();
+        let mut check = ChunkCheck::new(list);
+        let notes = Notes(Mutex::new(Vec::new()));
+        let dest = Dest::Region {
+            file: &mut file,
+            offset: before.len() as u64,
+            len: data.len() as u64,
+        };
+        let d = Download::new(&url, "test".into());
+        http::download(&direct(), d, dest, &mut check, &notes).unwrap();
+        assert!(std::fs::read(&path).unwrap() == [&before[..], &data, &after].concat());
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(sent <= 7 * chunk as u64, "sent {sent}");
+    }
+
+    #[test]
     fn goes_on_inside_a_chunk_when_every_response_is_cut_short() {
         // Every response ends after 20 KiB, under a third of a chunk: a connection that began
         // each chunk again would never get one whole.
