@@ -109,7 +109,7 @@ impl Chunklist {
             }
             m => bail!("unknown chunklist signature method {m}"),
         };
-        let chunks = data[HEADER_SIZE..chunks_end]
+        let chunks: Vec<_> = data[HEADER_SIZE..chunks_end]
             .as_chunks::<CHUNK_SIZE>()
             .0
             .iter()
@@ -120,6 +120,10 @@ impl Chunklist {
                 (size, h)
             })
             .collect();
+        ensure!(
+            chunks.iter().all(|&(size, _)| size > 0),
+            "the chunklist has an empty chunk"
+        );
         Ok(Chunklist { chunks, signature })
     }
 
@@ -313,6 +317,12 @@ mod tests {
         let mut v = make(&[b"abc"]);
         v[40] ^= 1;
         assert!(Chunklist::parse(&v).is_err());
+    }
+
+    #[test]
+    fn rejects_an_empty_chunk() {
+        let e = Chunklist::parse(&make(&[b"a", b""])).unwrap_err();
+        assert!(e.to_string().contains("empty chunk"), "{e}");
     }
 
     #[test]
