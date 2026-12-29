@@ -248,6 +248,10 @@ impl Check for ChunkCheck {
         self.hasher = Sha256::new();
     }
 
+    fn chunks(&self) -> Option<&[(u32, [u8; 32])]> {
+        Some(&self.list.chunks)
+    }
+
     fn finish(&mut self) -> Result<()> {
         ensure!(
             self.index == self.list.chunks.len() && self.filled == 0,

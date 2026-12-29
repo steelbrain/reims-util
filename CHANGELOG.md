@@ -20,6 +20,13 @@
   of downloading the package: it is copied into the image and checked chunk by chunk against
   Apple's chunklist as it is. A file of another size is refused before anything is downloaded,
   and one that differs from the chunklist anywhere at the first chunk that does.
+- Installers download over 4 connections at once (`--connections N`, 1 to 16; 1 downloads in
+  order on one, as before). Each connection fetches a run of the file's chunks and checks each
+  chunk against Apple's chunklist as it completes; a connection whose run is done takes the
+  second half of the longest run left, so none sits idle while another has chunks to fetch. A
+  file a parallel download left behind fills out of order: the next run checks it chunk by chunk
+  and fetches only the chunks that fail. A server that ignores ranges gets the download on one
+  connection.
 - reims-util's builds for Linux (x86-64 and arm64), macOS (Apple silicon) and Windows (x86-64)
   are published as GitHub releases: a nightly each day, a pre-release deleted 7 days after it is
   published, and a weekly each Monday, the latest release.

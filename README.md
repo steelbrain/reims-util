@@ -213,6 +213,12 @@ refuses a file that differs anywhere. The recovery image is still downloaded.
 reims-util offline-installer 26.7.1 --print-urls
 reims-util offline-installer 26.7.1 --package ~/Downloads/InstallAssistant.pkg
 ```
+### Faster downloads
+
+An installer downloads over 4 connections at once, each fetching its own chunks of the file and
+checking each against Apple's chunklist as it arrives; when one finishes its share, it takes half
+of what another has left. `--connections N` changes how many (1 to 16), and `--connections 1`
+downloads in order on one.
 
 ### Interrupted downloads
 
