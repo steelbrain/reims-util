@@ -270,6 +270,14 @@ fn short_name(name: &str, taken: &[[u8; 11]]) -> Result<([u8; 11], Option<Vec<u1
         !name.is_empty() && name.len() <= 255 && name != "." && name != "..",
         "bad file name {name:?}"
     );
+    // The specification keeps these out of long names. macOS and Windows would show the file
+    // under another name, or not open it.
+    ensure!(
+        !name.contains(|c: char| c < ' ' || r#""*/:<>?\|"#.contains(c))
+            && !name.ends_with(['.', ' ']),
+        "{name:?} is no name for a FAT32 volume: it holds one of \" * / : < > ? \\ | or a control \
+         character, or ends in a dot or a space"
+    );
     let valid = |c: char| c.is_ascii_alphanumeric() || "$%'-_@~`!(){}^#&".contains(c);
     let (base, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i + 1..]),
@@ -577,6 +585,19 @@ mod tests {
         assert_eq!(&s, b"CONTEN~1   ");
         let (s, _) = short_name(".contentVisibility", &[*b"CONTEN~1   "]).unwrap();
         assert_eq!(&s, b"CONTEN~2   ");
+    }
+
+    #[test]
+    fn refuses_names_fat32_cannot_hold() {
+        for name in [
+            "a:b", "a*b", "a?b", "a\\b", "a\"b", "a<b", "a>b", "a|b", "a\tb", "a.", "a ",
+        ] {
+            let files = [(format!("tools/{name}"), Data::Bytes(vec![1]))];
+            let e = make(64 << 20, 2048, "TEST", 1, &files, (0, 0)).unwrap_err();
+            assert!(e.to_string().contains("no name for a FAT32 volume"), "{e}");
+        }
+        let files = [("tools/.a b+c,é".to_string(), Data::Bytes(vec![1]))];
+        make(64 << 20, 2048, "TEST", 1, &files, (0, 0)).unwrap();
     }
 
     #[test]

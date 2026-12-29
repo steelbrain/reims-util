@@ -71,13 +71,17 @@ pub struct Outputs {
 }
 
 pub fn build(o: &Options, r: &dyn Reporter) -> Result<Outputs> {
-    // Read first, so a kext that can't go in fails before anything is downloaded.
+    // Read first, so a kext or a folder that can't go in fails before anything is downloaded.
     let added = o
         .add_kexts
         .iter()
         .map(added::read)
         .collect::<Result<Vec<_>>>()?;
     added::check(&added)?;
+    let mut folders = Vec::new();
+    for d in &o.add_dirs {
+        folders.extend(dir_files(d)?);
+    }
     let zip_path = cache::fetch(&RELEASE, r)?;
     progress::check(r)?;
     let resources_path = cache::fetch(&RESOURCES, r)?;
@@ -92,12 +96,11 @@ pub fn build(o: &Options, r: &dyn Reporter) -> Result<Outputs> {
         }
         kext_names.push(k.bundle);
     }
-    for d in &o.add_dirs {
-        files.extend(dir_files(d)?);
-    }
+    files.extend(folders);
     let mut seen = std::collections::HashSet::new();
-    for (p, _) in &files {
-        if !seen.insert(p.to_ascii_lowercase()) {
+    // Two of a folder are one folder.
+    for (p, _) in files.iter().filter(|(p, _)| !p.ends_with('/')) {
+        if !seen.insert(p.to_lowercase()) {
             bail!("{p} is on the image twice: an --add-dir folder holds a file the image has");
         }
     }
@@ -142,7 +145,8 @@ pub struct AddDir {
     pub dest: String,
 }
 
-/// `DIR[,DEST]`, DEST being a relative path on the volume, by default DIR's own name.
+/// `DIR[,DEST]`, DEST being a relative path on the volume, by default DIR's own name. DEST is what
+/// follows the last comma, so a DIR with a comma in it needs one.
 pub fn parse_dir(s: &str) -> Result<AddDir, String> {
     let (src, dest) = match s.rsplit_once(',') {
         Some((src, dest)) => (src, Some(dest)),
@@ -167,25 +171,48 @@ pub fn parse_dir(s: &str) -> Result<AddDir, String> {
     Ok(AddDir { src, dest })
 }
 
-/// The files under `d.src`, at their places under `d.dest`, in name order.
+/// The files under `d.src`, at their places under `d.dest`, in name order; an empty folder is a
+/// path that ends in `/`. A link to the folder is followed; within it, links and anything else
+/// that is neither a file nor a folder are refused, as in a kext (added.rs). More than the image
+/// holds is refused before it is read into memory.
 fn dir_files(d: &AddDir) -> Result<Vec<(String, Vec<u8>)>> {
-    fn walk(dir: &Path, at: &str, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+    fn walk(dir: &Path, at: &str, room: &mut u64, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
         let mut entries = std::fs::read_dir(dir)
-            .with_context(|| format!("read {}", dir.display()))?
-            .collect::<std::io::Result<Vec<_>>>()?;
+            .and_then(|r| r.collect::<std::io::Result<Vec<_>>>())
+            .with_context(|| format!("read {}", dir.display()))?;
+        if entries.is_empty() {
+            out.push((format!("{at}/"), Vec::new()));
+        }
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
+            let from = e.path();
             let name = e.file_name();
             let name = name
                 .to_str()
-                .with_context(|| format!("{} is not UTF-8", e.path().display()))?;
+                .with_context(|| format!("{} is not UTF-8", from.display()))?;
             let path = format!("{at}/{name}");
-            if e.file_type()?.is_dir() {
-                walk(&e.path(), &path, out)?;
-            } else {
-                let data = std::fs::read(e.path())
-                    .with_context(|| format!("read {}", e.path().display()))?;
+            // Of the entry itself, not of what a link names.
+            let meta = e
+                .metadata()
+                .with_context(|| format!("read {}", from.display()))?;
+            if meta.is_dir() {
+                walk(&from, &path, room, out)?;
+            } else if meta.is_file() {
+                *room = room.checked_sub(meta.len()).with_context(|| {
+                    format!(
+                        "the image, {}, has no room for {}",
+                        progress::bytes(DISK_SIZE),
+                        from.display()
+                    )
+                })?;
+                let data =
+                    std::fs::read(&from).with_context(|| format!("read {}", from.display()))?;
                 out.push((path, data));
+            } else {
+                bail!(
+                    "{} is neither a file nor a folder (a link?): give a folder of files",
+                    from.display()
+                );
             }
         }
         Ok(())
@@ -194,7 +221,8 @@ fn dir_files(d: &AddDir) -> Result<Vec<(String, Vec<u8>)>> {
         bail!("{} is not a folder", d.src.display());
     }
     let mut out = Vec::new();
-    walk(&d.src, &d.dest, &mut out)?;
+    let mut room = DISK_SIZE;
+    walk(&d.src, &d.dest, &mut room, &mut out)?;
     Ok(out)
 }
 
@@ -342,11 +370,20 @@ mod tests {
         std::fs::write(root.join("tools/b.sh"), b"b").unwrap();
         std::fs::write(root.join("tools/a.sh"), b"a").unwrap();
         std::fs::write(root.join("tools/sub/c.plist"), b"c").unwrap();
+        std::fs::create_dir(root.join("tools/empty")).unwrap();
         let src = root.join("tools");
         let d = parse_dir(src.to_str().unwrap()).unwrap();
         assert_eq!(d.dest, "tools");
         let names: Vec<_> = dir_files(&d).unwrap().into_iter().map(|(p, _)| p).collect();
-        assert_eq!(names, ["tools/a.sh", "tools/b.sh", "tools/sub/c.plist"]);
+        assert_eq!(
+            names,
+            [
+                "tools/a.sh",
+                "tools/b.sh",
+                "tools/empty/",
+                "tools/sub/c.plist"
+            ]
+        );
         let d = parse_dir(&format!("{},VM/Setup/", src.display())).unwrap();
         assert_eq!(d.dest, "VM/Setup");
         assert_eq!(dir_files(&d).unwrap()[0].0, "VM/Setup/a.sh");
@@ -356,6 +393,35 @@ mod tests {
         assert!(
             dir_files(&parse_dir(&format!("{},t", root.join("none").display())).unwrap()).is_err()
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A link in an added folder could name a folder above it, or a device: it is refused, and so
+    /// is a folder that holds more than the image, before its files are read.
+    #[test]
+    #[cfg(unix)]
+    fn added_folders_hold_files_that_fit() {
+        let root = std::env::temp_dir().join(format!("reims-util-add-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("tools");
+        std::fs::create_dir_all(&src).unwrap();
+        let link = root.join("tools-link");
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+        std::fs::write(src.join("a.sh"), b"a").unwrap();
+        // The folder itself may be a link.
+        let files = dir_files(&parse_dir(link.to_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(files, [("tools-link/a.sh".to_string(), b"a".to_vec())]);
+        for to in ["..", "a.sh", "/dev/zero", "none"] {
+            let inner = src.join("link");
+            std::os::unix::fs::symlink(to, &inner).unwrap();
+            let e = dir_files(&parse_dir(src.to_str().unwrap()).unwrap()).unwrap_err();
+            assert!(e.to_string().contains("neither a file nor a folder"), "{e}");
+            std::fs::remove_file(inner).unwrap();
+        }
+        let big = std::fs::File::create(src.join("big")).unwrap();
+        big.set_len(DISK_SIZE + 1).unwrap();
+        let e = dir_files(&parse_dir(src.to_str().unwrap()).unwrap()).unwrap_err();
+        assert!(e.to_string().contains("has no room for"), "{e}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
