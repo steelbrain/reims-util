@@ -52,7 +52,7 @@ pub enum Command {
     /// Make an offline installer: a disk image that installs an exact release of macOS (11 to
     /// 26) with no network
     #[command(after_help = OFFLINE_HELP)]
-    OfflineInstaller(InstallerArgs),
+    OfflineInstaller(OfflineArgs),
 }
 
 const OPENCORE_HELP: &str = "\
@@ -148,6 +148,20 @@ pub struct InstallerArgs {
     output: PathBuf,
 }
 
+#[derive(Args, Clone, Debug)]
+pub struct OfflineArgs {
+    #[command(flatten)]
+    installer: InstallerArgs,
+    /// Print where Apple serves the installer's package and its chunklist, to download the
+    /// package with a download manager, and make nothing
+    #[arg(long, conflicts_with = "package")]
+    print_urls: bool,
+    /// An InstallAssistant.pkg downloaded some other way, to copy into the image instead of
+    /// downloading it: it is checked against Apple's chunklist as it is copied
+    #[arg(long, value_name = "FILE")]
+    package: Option<PathBuf>,
+}
+
 const ONLINE_HELP: &str = "\
 VERSION is a name (tahoe, big-sur), a number (26, 10.15) or latest. The installer is
 macOS-<name>-online-installer.dmg, as Apple serves it, checked against Apple's signature.
@@ -172,7 +186,13 @@ reims-util made, its installer on exFAT, is made again from the installer it hol
 In Recovery, erase the VM's disk in Disk Utility (APFS), then open Utilities > Terminal and
 run:
 
-  sh /Volumes/Installer/install-macos.sh";
+  sh /Volumes/Installer/install-macos.sh
+
+The package, the bulk of it, can come from a download manager instead: --print-urls prints its
+URL, and --package uses the file, checked chunk by chunk against Apple's chunklist.
+
+  reims-util offline-installer 26.7.1 --print-urls
+  reims-util offline-installer 26.7.1 --package ~/Downloads/InstallAssistant.pkg";
 
 /// Whether an installer command lists, rather than makes, the versions.
 fn lists(version: &Option<String>) -> bool {
@@ -255,7 +275,7 @@ fn run_command(command: Command, json: bool, r: &dyn Reporter) -> Result<()> {
             }
             finish(json, &out)
         }
-        Command::OfflineInstaller(a) if lists(&a.version) => {
+        Command::OfflineInstaller(a) if lists(&a.installer.version) => {
             let list = installer::list(r)?;
             if !json {
                 for i in &list {
@@ -273,7 +293,7 @@ fn run_command(command: Command, json: bool, r: &dyn Reporter) -> Result<()> {
             finish(json, &list)
         }
         Command::OfflineInstaller(a) => {
-            let version = a.version.unwrap_or_default();
+            let version = a.installer.version.unwrap_or_default();
             let list = installer::list(r)?;
             let i = installer::find(&list, &version).with_context(|| {
                 format!(
@@ -281,7 +301,26 @@ fn run_command(command: Command, json: bool, r: &dyn Reporter) -> Result<()> {
                      lists them"
                 )
             })?;
-            let out = installer::offline_installer(i, &a.output, r)?;
+            if a.print_urls {
+                if !json {
+                    println!("{}", i.url);
+                    if let Some(u) = &i.integrity_url {
+                        println!("{u}");
+                    }
+                    eprintln!(
+                        "\n{}'s InstallAssistant.pkg is {} ({} bytes), and the second URL its \
+                         chunklist. Download the package with any download manager, then:\n  \
+                         reims-util offline-installer {} --package <the file>",
+                        i.label(),
+                        progress::bytes(i.size),
+                        i.size,
+                        i.build
+                    );
+                }
+                return finish(json, i);
+            }
+            let out =
+                installer::offline_installer(i, &a.installer.output, a.package.as_deref(), r)?;
             if !json {
                 println!("{}", out.image.display());
                 eprintln!(

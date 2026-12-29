@@ -202,6 +202,17 @@ into the installer, and goes on from there as any macOS install does.
 
 reims-util takes the proxy from `HTTPS_PROXY` (or `ALL_PROXY`, `HTTP_PROXY`), and on Windows from
 the proxy set in Windows when none of those is set. It does not read a PAC script.
+### Downloading with a download manager
+
+An offline installer's package, the bulk of it, can come from a download manager:
+`--print-urls` prints where Apple serves it and its chunklist, and `--package FILE` copies the
+downloaded file into the image, checking each chunk against Apple's chunklist as it goes, and
+refuses a file that differs anywhere. The recovery image is still downloaded.
+
+```sh
+reims-util offline-installer 26.7.1 --print-urls
+reims-util offline-installer 26.7.1 --package ~/Downloads/InstallAssistant.pkg
+```
 
 ### Interrupted downloads
 

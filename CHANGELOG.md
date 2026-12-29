@@ -15,6 +15,11 @@
   VM's disk without OpenCore).
 - `opencore --add-dir DIR[,DEST]` copies a folder onto the image's volume, as `DEST` (a path from
   its root), for files to use from Recovery.
+- `offline-installer --print-urls` prints the URLs of the installer's package and its chunklist,
+  to download the package with a download manager, and `--package FILE` uses that file instead
+  of downloading the package: it is copied into the image and checked chunk by chunk against
+  Apple's chunklist as it is. A file of another size is refused before anything is downloaded,
+  and one that differs from the chunklist anywhere at the first chunk that does.
 - reims-util's builds for Linux (x86-64 and arm64), macOS (Apple silicon) and Windows (x86-64)
   are published as GitHub releases: a nightly each day, a pre-release deleted 7 days after it is
   published, and a weekly each Monday, the latest release.

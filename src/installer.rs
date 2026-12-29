@@ -338,7 +338,29 @@ const BASE_SYSTEM: &str = "BaseSystem.dmg";
 /// image already there is checked, and repaired if it needs it. An image already there whose
 /// install-macos.sh is another, such as an earlier reims-util's, gets this one's in place
 /// ([`refresh_script`]), unless a VM has the image open.
-pub fn offline_installer(inst: &Installer, dir: &Path, r: &dyn Reporter) -> Result<Outputs> {
+///
+/// With `package`, an `InstallAssistant.pkg` downloaded some other way (a download manager, from
+/// [`Installer::url`]), the package is copied from that file instead, checked against the same
+/// chunklist as it is copied ([`import`]); the recovery image is still downloaded.
+pub fn offline_installer(
+    inst: &Installer,
+    dir: &Path,
+    package: Option<&Path>,
+    r: &dyn Reporter,
+) -> Result<Outputs> {
+    if let Some(src) = package {
+        // Before anything is downloaded.
+        let len = std::fs::metadata(src)
+            .with_context(|| format!("read {}", src.display()))?
+            .len();
+        ensure!(
+            len == inst.size,
+            "{} is {len} bytes, and {}'s InstallAssistant.pkg {}",
+            src.display(),
+            inst.label(),
+            inst.size
+        );
+    }
     let major = inst.version.split('.').next().unwrap_or_default();
     let v = recovery::find(major)
         .with_context(|| format!("no recovery image for macOS {major} to boot the installer"))?;
@@ -470,14 +492,18 @@ pub fn offline_installer(inst: &Installer, dir: &Path, r: &dyn Reporter) -> Resu
     };
     rec.download(dmg, &mut rec_check, r)?;
     progress::check(r)?;
-    let mut d = Download::new(&inst.url, format!("Downloading {}", inst.label()));
-    d.size = Some(inst.size);
-    let pkg = Dest::Region {
-        file: &mut f,
-        offset: pkg_at,
-        len: inst.size,
-    };
-    http::download(&agent, d, pkg, pkg_check.as_mut(), r)?;
+    if let Some(src) = package {
+        import(src, &mut f, pkg_at, inst.size, pkg_check.as_mut(), r)?;
+    } else {
+        let mut d = Download::new(&inst.url, format!("Downloading {}", inst.label()));
+        d.size = Some(inst.size);
+        let pkg = Dest::Region {
+            file: &mut f,
+            offset: pkg_at,
+            len: inst.size,
+        };
+        http::download(&agent, d, pkg, pkg_check.as_mut(), r)?;
+    }
     if let Some(digest) = &inst.digest {
         check_toc(&mut f, pkg_at, digest)?;
     }
@@ -486,6 +512,60 @@ pub fn offline_installer(inst: &Installer, dir: &Path, r: &dyn Reporter) -> Resu
     std::fs::rename(&part, &path).with_context(|| format!("write {}", path.display()))?;
     r.note(&format!("Wrote {}", path.display()));
     Ok(out)
+}
+
+/// Copies `src`, a package downloaded some other way, to `len` bytes at `offset` in `f`, feeding
+/// `check` as a download does: with a chunklist, each 10 MiB is checked against Apple's SHA-256
+/// of it, and a file that differs anywhere (damaged, cut short, or another release's) is refused
+/// at the first chunk that does.
+fn import(
+    src: &Path,
+    f: &mut File,
+    offset: u64,
+    len: u64,
+    check: &mut dyn Check,
+    r: &dyn Reporter,
+) -> Result<()> {
+    use std::io::Write;
+    let mut from = File::open(src).with_context(|| format!("open {}", src.display()))?;
+    let have = from.metadata()?.len();
+    ensure!(
+        have == len,
+        "{} is {have} bytes, the installer {len}",
+        src.display()
+    );
+    r.step(&format!(
+        "Copying {} into the image{}",
+        src.display(),
+        if check.verifies() {
+            ", checking it against Apple's chunklist"
+        } else {
+            ""
+        }
+    ));
+    check.restart_at(0);
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; 8 << 20];
+    let mut done = 0u64;
+    while done < len {
+        progress::check(r)?;
+        let n = usize::try_from((len - done).min(buf.len() as u64))?;
+        from.read_exact(&mut buf[..n])
+            .with_context(|| format!("read {}", src.display()))?;
+        if let Err(at) = check.feed(&buf[..n]) {
+            bail!(
+                "{} does not match Apple's chunklist from byte {at} on: it is damaged, or \
+                 another release's; download it again",
+                src.display()
+            );
+        }
+        f.write_all(&buf[..n])?;
+        done += n as u64;
+        r.progress(done, Some(len));
+    }
+    check
+        .finish()
+        .with_context(|| format!("{} against Apple's chunklist", src.display()))
 }
 
 /// Whether `len` bytes at `offset` in `f` pass `check` whole (a check that reads nothing passes
@@ -1648,5 +1728,68 @@ cp "$pkg" "$ss/SharedSupport.dmg"
     fn formats_dates() {
         let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000);
         assert_eq!(date_string(t), "2026-09-21");
+    }
+
+    struct Quiet;
+    impl Reporter for Quiet {
+        fn event(&self, _: progress::Event) {}
+    }
+
+    /// A package from a download manager is copied into its place whole, and refused at the
+    /// first chunk that differs from Apple's chunklist, or when it is not the package's size.
+    #[test]
+    fn imports_a_package_only_as_its_chunklist_has_it() {
+        use crate::chunklist::Signature;
+        use sha2::{Digest, Sha256};
+        let chunk = 64 << 10;
+        let data: Vec<u8> = (0..5 * chunk).map(|i| (i * 13 + i / 509) as u8).collect();
+        let list = || Chunklist {
+            chunks: data
+                .chunks(chunk)
+                .map(|c| (c.len() as u32, Sha256::digest(c).into()))
+                .collect(),
+            signature: Signature::Digest,
+        };
+        let dir = std::env::temp_dir().join(format!("reims-util-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, image) = (dir.join("InstallAssistant.pkg"), dir.join("image"));
+        let offset = 4096u64;
+        let len = data.len() as u64;
+        let open = || {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&image)
+                .unwrap();
+            f.set_len(offset + len).unwrap();
+            f
+        };
+
+        std::fs::write(&src, &data).unwrap();
+        let mut f = open();
+        let mut check = ChunkCheck::new(list());
+        import(&src, &mut f, offset, len, &mut check, &Quiet).unwrap();
+        let got = std::fs::read(&image).unwrap();
+        assert!(got[..offset as usize].iter().all(|&b| b == 0));
+        assert!(got[offset as usize..] == data[..]);
+
+        let mut bad = data.clone();
+        bad[3 * chunk + 100] ^= 1;
+        std::fs::write(&src, &bad).unwrap();
+        let mut check = ChunkCheck::new(list());
+        let e = import(&src, &mut open(), offset, len, &mut check, &Quiet).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(&format!("from byte {}", 3 * chunk)),
+            "{e:#}"
+        );
+
+        std::fs::write(&src, &data[..data.len() - 1]).unwrap();
+        let mut check = ChunkCheck::new(list());
+        let e = import(&src, &mut open(), offset, len, &mut check, &Quiet).unwrap_err();
+        assert!(format!("{e:#}").contains("bytes, the installer"), "{e:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
