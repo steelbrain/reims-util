@@ -7,9 +7,15 @@
 //! A download whose connection broke off ([`cut_off`]) counts that against the address the
 //! connection was on. The connections that follow go first to the host's addresses with the
 //! fewest such counts; among equals they keep the name server's order. So downloads move off a
-//! bad node to the next address in the answer. When every address is bad, the download still
-//! fails: this does not ask another name server. The same is true behind a proxy, which picks
-//! the node itself.
+//! bad node to the next address in the answer.
+//!
+//! The addresses of one answer are one CDN's, and all of them can be bad. In China, Apple's name
+//! for recovery images is an alias of one CDN's name or of another's by turns, and name servers
+//! keep the one they got for up to ten minutes. So once two of its addresses are bad, connections
+//! go to the other CDNs first ([`Nodes::elsewhere`]).
+//!
+//! For any other host, a download fails when every address is bad. The same is true behind a
+//! proxy, which picks the node itself.
 
 use crate::progress::Reporter;
 use std::cell::Cell;
@@ -23,6 +29,14 @@ use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
 };
 use ureq::{Agent, Error};
+
+/// Apple's name for recovery images.
+const RECOVERY: &str = "oscdn.apple.com";
+/// The CDN that [`RECOVERY`] is an alias of outside China. It has the files for any client, but is
+/// slow from China.
+const AKAMAI: &str = "oscdn.apple.com.edgesuite.net";
+/// One of the CDNs that [`RECOVERY`] is an alias of in China. Its nodes are all there.
+const QTLCDN: &str = "appledownload.qtlcdn.com";
 
 /// Each address a connection broke off on, and how many times.
 static STRIKES: Mutex<Vec<(SocketAddr, u32)>> = Mutex::new(Vec::new());
@@ -95,6 +109,34 @@ pub fn timed_out(e: &io::Error) -> bool {
 #[derive(Debug)]
 struct Nodes<R>(R);
 
+impl<R: Resolver> Nodes<R> {
+    /// The addresses of the CDNs to go to for [`RECOVERY`] when its own `answer` is bad. A name
+    /// that does not resolve adds none.
+    ///
+    /// Where `answer` is Akamai's there is no other CDN to go to: a network that breaks
+    /// connections off outside China is no reason to go to nodes in China.
+    fn elsewhere(
+        &self,
+        uri: &Uri,
+        answer: &[SocketAddr],
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Vec<SocketAddr> {
+        let ask = |name: &str| {
+            let uri = uri.to_string().replacen(RECOVERY, name, 1);
+            uri.parse()
+                .ok()
+                .and_then(|uri| self.0.resolve(&uri, config, timeout).ok())
+                .map_or_else(Vec::new, |addrs| addrs.to_vec())
+        };
+        let akamai = ask(AKAMAI);
+        if answer.iter().any(|a| akamai.contains(a)) {
+            return Vec::new();
+        }
+        [ask(QTLCDN), akamai].concat()
+    }
+}
+
 impl<R: Resolver> Resolver for Nodes<R> {
     fn resolve(
         &self,
@@ -104,11 +146,31 @@ impl<R: Resolver> Resolver for Nodes<R> {
     ) -> Result<ResolvedSocketAddrs, Error> {
         // If the name does not resolve, no node is to blame.
         NODE.set(None);
-        let mut addrs = self.0.resolve(uri, config, timeout)?;
+        let answer = self.0.resolve(uri, config, timeout)?;
+        let bad = {
+            let strikes = STRIKES.lock().unwrap_or_else(PoisonError::into_inner);
+            answer.iter().filter(|a| count(&strikes, a) > 0).count()
+        };
+        let mut addrs = Vec::new();
+        if uri.host() == Some(RECOVERY) && bad >= answer.len().min(2) {
+            addrs = self.elsewhere(uri, &answer, config, timeout);
+        }
+        for a in answer.iter() {
+            if !addrs.contains(a) {
+                addrs.push(*a);
+            }
+        }
         let strikes = STRIKES.lock().unwrap_or_else(PoisonError::into_inner);
-        // A stable sort: equals keep the name server's order.
+        // A stable sort: equals keep their order, the other CDNs' first and then the name server's.
         addrs.sort_by_key(|a| count(&strikes, a));
-        Ok(addrs)
+        let mut sorted = self.empty();
+        for a in addrs {
+            // Past the most it holds are the worst ones.
+            if sorted.try_push(a).is_err() {
+                break;
+            }
+        }
+        Ok(sorted)
     }
 }
 
@@ -172,5 +234,139 @@ impl Transport for Noted {
 
     fn is_tls(&self) -> bool {
         self.inner.is_tls()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ureq::Timeout;
+    use ureq::unversioned::transport::time::Duration;
+
+    /// A name server that knows these names.
+    #[derive(Debug)]
+    struct Names(Vec<(&'static str, Vec<SocketAddr>)>);
+
+    impl Resolver for Names {
+        fn resolve(
+            &self,
+            uri: &Uri,
+            _: &Config,
+            _: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, Error> {
+            let (_, nodes) = self
+                .0
+                .iter()
+                .find(|(name, _)| uri.host() == Some(name))
+                .ok_or(Error::HostNotFound)?;
+            let mut addrs = self.empty();
+            for a in nodes {
+                addrs.push(*a);
+            }
+            Ok(addrs)
+        }
+    }
+
+    /// `n` addresses from `first` on. The counts are the process's, so each test has its own.
+    fn nodes(first: &str, n: u8) -> Vec<SocketAddr> {
+        let first: std::net::Ipv4Addr = first.parse().unwrap();
+        let [a, b, c, d] = first.octets();
+        (0..n).map(|i| ([a, b, c, d + i], 80).into()).collect()
+    }
+
+    fn resolve(names: &Nodes<Names>, host: &str) -> Vec<SocketAddr> {
+        let uri = format!("http://{host}/x/BaseSystem.dmg").parse().unwrap();
+        let timeout = NextTimeout {
+            after: Duration::NotHappening,
+            reason: Timeout::Resolve,
+        };
+        let config = Agent::config_builder().build();
+        names.resolve(&uri, &config, timeout).unwrap().to_vec()
+    }
+
+    fn breaks_off(addr: SocketAddr) {
+        NODE.set(Some(Node { addr, others: true }));
+        strike();
+    }
+
+    #[test]
+    fn goes_to_other_cdns_once_two_nodes_are_bad() {
+        let (bad, china, akamai) = (
+            nodes("192.0.2.10", 3),
+            nodes("192.0.2.20", 1),
+            nodes("192.0.2.30", 1),
+        );
+        let names = Nodes(Names(vec![
+            (RECOVERY, bad.clone()),
+            (QTLCDN, china.clone()),
+            (AKAMAI, akamai.clone()),
+        ]));
+        assert_eq!(resolve(&names, RECOVERY), bad);
+        breaks_off(bad[0]);
+        assert_eq!(resolve(&names, RECOVERY), [bad[1], bad[2], bad[0]]);
+        breaks_off(bad[1]);
+        assert_eq!(
+            resolve(&names, RECOVERY),
+            [china[0], akamai[0], bad[2], bad[0], bad[1]]
+        );
+        breaks_off(china[0]);
+        assert_eq!(
+            resolve(&names, RECOVERY),
+            [akamai[0], bad[2], china[0], bad[0], bad[1]]
+        );
+    }
+
+    #[test]
+    fn goes_to_no_node_in_china_from_outside() {
+        let (china, akamai) = (nodes("192.0.2.40", 1), nodes("192.0.2.50", 2));
+        let names = Nodes(Names(vec![
+            (RECOVERY, akamai.clone()),
+            (QTLCDN, china),
+            (AKAMAI, vec![akamai[1], akamai[0]]),
+        ]));
+        breaks_off(akamai[0]);
+        breaks_off(akamai[1]);
+        assert_eq!(resolve(&names, RECOVERY), akamai);
+    }
+
+    #[test]
+    fn keeps_to_the_hosts_own_nodes_without_other_names() {
+        let (china, own, bad) = (
+            nodes("192.0.2.60", 1),
+            nodes("192.0.2.70", 2),
+            nodes("192.0.2.80", 1),
+        );
+        // The installer's package has a name of its own, and here Akamai's does not resolve.
+        let names = Nodes(Names(vec![
+            ("swcdn.apple.com", own.clone()),
+            (RECOVERY, bad.clone()),
+            (QTLCDN, china.clone()),
+        ]));
+        breaks_off(own[0]);
+        breaks_off(own[1]);
+        assert_eq!(resolve(&names, "swcdn.apple.com"), own);
+        // An answer of one address is bad with that one.
+        assert_eq!(resolve(&names, RECOVERY), bad);
+        breaks_off(bad[0]);
+        assert_eq!(resolve(&names, RECOVERY), [china[0], bad[0]]);
+    }
+
+    #[test]
+    fn leaves_the_worst_out_past_sixteen() {
+        let (bad, china, akamai) = (
+            nodes("192.0.2.100", 14),
+            nodes("192.0.2.120", 4),
+            nodes("192.0.2.130", 2),
+        );
+        let names = Nodes(Names(vec![
+            (RECOVERY, bad.clone()),
+            (QTLCDN, china.clone()),
+            (AKAMAI, akamai.clone()),
+        ]));
+        for a in &bad[..4] {
+            breaks_off(*a);
+        }
+        let expected = [&china[..], &akamai, &bad[4..]].concat();
+        assert_eq!(resolve(&names, RECOVERY), expected);
     }
 }
