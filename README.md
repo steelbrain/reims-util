@@ -135,6 +135,17 @@ Info.plist names, or none for a kext with no code. reims-util refuses a kext wit
 bundle identifier of one given before it (the image's FAT32 partition doesn't tell names apart by
 case), and one that links against a kext given after it.
 
+#### Adding files
+
+`--add-dir DIR[,DEST]` copies a folder onto the image's volume, as `DEST`, a path from its root
+(by default the folder's own name): scripts to run from Recovery, say, which mounts the volume
+with `diskutil mount` (it is the `OPENCORE` partition). Repeat it for more, into one folder too. reims-util refuses a
+folder that holds a file the image has already, as FAT32 doesn't tell names apart by case.
+
+```sh
+reims-util opencore -o OpenCore.vmdk --add-dir ~/vm-setup,Setup
+```
+
 ### Online installers
 
 ```sh
