@@ -304,9 +304,11 @@ fn run_command(command: Command, json: bool, r: &dyn Reporter) -> Result<()> {
             if a.print_urls {
                 if !json {
                     println!("{}", i.url);
-                    if let Some(u) = &i.integrity_url {
-                        println!("{u}");
-                    }
+                    // Without a chunklist --package takes no file.
+                    let Some(u) = &i.integrity_url else {
+                        return finish(json, i);
+                    };
+                    println!("{u}");
                     eprintln!(
                         "\n{}'s InstallAssistant.pkg is {} ({} bytes), and the second URL its \
                          chunklist. Download the package with any download manager, then:\n  \

@@ -384,6 +384,10 @@ pub fn offline_installer(
         None => Box::new(http::NoCheck),
     };
 
+    if let Some(src) = package {
+        checkable(src, pkg_check.as_ref())?;
+    }
+
     let disk = image_layout(inst, &install_script(inst), rec.size(), &rec.chunklist)?;
     let (Some(pkg_at), Some(dmg_at)) = (disk.place(PACKAGE), disk.place(BASE_SYSTEM)) else {
         bail!("the image has no place for its files");
@@ -514,10 +518,22 @@ pub fn offline_installer(
     Ok(out)
 }
 
+/// Refuses `src`, a package downloaded some other way, where Apple gives no chunklist to check it
+/// against: a download comes from Apple's server over HTTPS, and a file from anywhere.
+fn checkable(src: &Path, check: &dyn Check) -> Result<()> {
+    ensure!(
+        check.verifies(),
+        "Apple gives no chunklist for this installer, so {} can't be checked: run this without \
+         --package, which downloads it from Apple",
+        src.display()
+    );
+    Ok(())
+}
+
 /// Copies `src`, a package downloaded some other way, to `len` bytes at `offset` in `f`, feeding
-/// `check` as a download does: with a chunklist, each 10 MiB is checked against Apple's SHA-256
-/// of it, and a file that differs anywhere (damaged, cut short, or another release's) is refused
-/// at the first chunk that does.
+/// `check` as a download does: each 10 MiB is checked against Apple's SHA-256 of it, and a file
+/// that differs anywhere (damaged, cut short, or another release's) is refused at the first chunk
+/// that does.
 fn import(
     src: &Path,
     f: &mut File,
@@ -527,6 +543,7 @@ fn import(
     r: &dyn Reporter,
 ) -> Result<()> {
     use std::io::Write;
+    checkable(src, check)?;
     let mut from = File::open(src).with_context(|| format!("open {}", src.display()))?;
     let have = from.metadata()?.len();
     ensure!(
@@ -535,13 +552,8 @@ fn import(
         src.display()
     );
     r.step(&format!(
-        "Copying {} into the image{}",
-        src.display(),
-        if check.verifies() {
-            ", checking it against Apple's chunklist"
-        } else {
-            ""
-        }
+        "Copying {} into the image, checking it against Apple's chunklist",
+        src.display()
     ));
     check.restart_at(0);
     f.seek(SeekFrom::Start(offset))?;
@@ -1790,6 +1802,11 @@ cp "$pkg" "$ss/SharedSupport.dmg"
         let mut check = ChunkCheck::new(list());
         let e = import(&src, &mut open(), offset, len, &mut check, &Quiet).unwrap_err();
         assert!(format!("{e:#}").contains("bytes, the installer"), "{e:#}");
+
+        // The right size, and no chunklist to check it against.
+        std::fs::write(&src, &data).unwrap();
+        let e = import(&src, &mut open(), offset, len, &mut http::NoCheck, &Quiet).unwrap_err();
+        assert!(format!("{e:#}").contains("can't be checked"), "{e:#}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
