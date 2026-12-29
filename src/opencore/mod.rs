@@ -93,8 +93,11 @@ pub fn build(o: &Options, r: &dyn Reporter) -> Result<Outputs> {
         .into_iter()
         .map(|(p, d)| (p, Data::Bytes(d)))
         .collect();
-    let disk = image::esp_disk(DISK_SIZE, "OPENCORE", &files)?;
     let format = Format::for_path(&o.output);
+    // An image made again over itself keeps its GUIDs, so the firmware's boot entry for it still
+    // finds it.
+    let ids = image::existing_ids(&o.output, format);
+    let disk = image::esp_disk(DISK_SIZE, "OPENCORE", &files, ids)?;
     image::write(&disk, &o.output, format)?;
     r.note(&format!("Wrote {}", o.output.display()));
     let ovmf = match &o.ovmf_dir {

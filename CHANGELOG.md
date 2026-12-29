@@ -10,6 +10,9 @@
 - On Windows, with no `HTTPS_PROXY`, `ALL_PROXY` or `HTTP_PROXY` set, downloads go through the
   proxy set in Windows (Internet Options, or a proxy tool's "system proxy" switch). A PAC script
   is not read.
+- An OpenCore image made again over an existing one keeps its disk and partition GUIDs, so the
+  firmware's boot entry for it still finds it (VMware's firmware otherwise boots macOS from the
+  VM's disk without OpenCore).
 - reims-util's builds for Linux (x86-64 and arm64), macOS (Apple silicon) and Windows (x86-64)
   are published as GitHub releases: a nightly each day, a pre-release deleted 7 days after it is
   published, and a weekly each Monday, the latest release.
