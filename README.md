@@ -137,14 +137,19 @@ case), and one that links against a kext given after it.
 
 #### Adding files
 
-`--add-dir DIR[,DEST]` copies a folder onto the image's volume, as `DEST`, a path from its root
-(by default the folder's own name): scripts to run from Recovery, say, which mounts the volume
-with `diskutil mount` (it is the `OPENCORE` partition). Repeat it for more, into one folder too. reims-util refuses a
-folder that holds a file the image has already, as FAT32 doesn't tell names apart by case.
+`--add-dir` copies a folder onto the image's volume, such as scripts to run from Recovery:
 
 ```sh
-reims-util opencore -o OpenCore.vmdk --add-dir ~/vm-setup,Setup
+reims-util opencore -o OpenCore.qcow2 --add-dir ~/vm-setup,Setup
 ```
+
+The value is `DIR[,DEST]`: the folder, and its path on the volume, by default the folder's own
+name at the volume's root. A folder with a comma in its path needs a DEST. Repeat it for more
+folders; several can go into one. In Recovery, `diskutil mount OPENCORE` mounts the volume.
+
+The folder may hold files and folders, up to the image's 128 MiB, and no links. reims-util
+refuses a file the image already has (FAT32 doesn't tell names apart by case) and a name FAT32
+can't hold, such as one with a colon.
 
 ### Online installers
 
@@ -198,32 +203,34 @@ reims-ctl uses the image where it is, read-only, so it isn't copied again. Once 
 The script puts "Install macOS ….app" on the disk you erased and starts it; the VM restarts
 into the installer, and goes on from there as any macOS install does.
 
+### Faster downloads
+
+An installer downloads over 4 connections at once. Each fetches its own chunks of the file and
+checks each one against Apple's chunklist before it writes it into the file. If the server or
+your network refuses some of the connections, the download goes on with the others.
+
+Apple's CDN gives several addresses, and some can be bad: in China, some send only the first
+mebibyte of a recovery image, or nothing. When a connection breaks off, the next ones go to the
+other addresses first. If every address is bad, the download fails: use a proxy or another DNS
+server.
+
 ### Proxies
 
-reims-util takes the proxy from `HTTPS_PROXY` (or `ALL_PROXY`, `HTTP_PROXY`), and on Windows from
-the proxy set in Windows when none of those is set. It does not read a PAC script.
-### Downloading with a download manager
+Downloads go through the proxy in `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY`. On Windows, when
+none of them is set, they go through the proxy set in Windows, if it is one address for all
+protocols. A setup script (PAC) and a proxy set for one protocol alone are not used.
 
-An offline installer's package, the bulk of it, can come from a download manager:
-`--print-urls` prints where Apple serves it and its chunklist, and `--package FILE` copies the
-downloaded file into the image, checking each chunk against Apple's chunklist as it goes, and
-refuses a file that differs anywhere. The recovery image is still downloaded.
+### Download managers
+
+You can download an offline installer's package, the bulk of it, with a download manager.
+`--print-urls` prints Apple's URL for it and for its chunklist, and `--package FILE` copies the
+file you downloaded into the image. Each chunk is checked against Apple's chunklist, and a file
+that differs anywhere is refused. The recovery image is still downloaded.
 
 ```sh
 reims-util offline-installer 26.7.1 --print-urls
 reims-util offline-installer 26.7.1 --package ~/Downloads/InstallAssistant.pkg
 ```
-### Faster downloads
-
-An installer downloads over 4 connections at once, each fetching its own chunks of the file and
-checking each against Apple's chunklist as it arrives; when one finishes its share, it takes half
-of what another has left. `--connections N` changes how many (1 to 16), and `--connections 1`
-downloads in order on one.
-
-Apple's CDN answers with several nodes' addresses, and some nodes end every response early. In
-China, some send only the first mebibyte of a recovery image, or nothing. When a connection breaks
-off, the next connections go to the other addresses first. When every address in the answer is
-bad, the download still fails: then a proxy, or another DNS server, is what helps.
 
 ### Interrupted downloads
 

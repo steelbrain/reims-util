@@ -2,35 +2,36 @@
 
 ## Unreleased
 
-- The tests build and run on Windows: the ones that run `install-macos.sh` or hold a file lock
-  as QEMU does run on Linux and macOS only.
-- On Windows the cache is `%LOCALAPPDATA%\reims-util` (unless `XDG_CACHE_HOME` is set), so
-  reims-util runs from PowerShell and cmd, which set no `HOME`, and shares one cache with Git
-  Bash.
-- On Windows, with no `HTTPS_PROXY`, `ALL_PROXY` or `HTTP_PROXY` set, downloads go through the
-  proxy set in Windows (Internet Options, or a proxy tool's "system proxy" switch). A PAC script
-  is not read.
+- Installers download over 4 connections at once. Each connection fetches a run of the file's
+  chunks and checks each chunk against Apple's chunklist before it writes it to the file; one
+  whose run is done takes the second half of the longest run left. Where the server or the
+  network refuses some of the connections, the others take their runs, down to one. An
+  interrupted download has gaps: the next run checks every chunk that is there and fetches only
+  the ones that fail. A server that ignores ranges gets the download on one connection.
+- A connection that breaks off (a response cut short, a failed request, a 5xx, a damaged chunk)
+  counts against its address, and new connections go to the host's other addresses first. In
+  China some of the nodes Apple's CDN gives out end every response to a recovery image early,
+  while others send it whole.
+- `offline-installer --print-urls` prints the URLs of the installer's package and its chunklist,
+  to download the package with a download manager, and `--package FILE` copies that file into the
+  image instead of downloading it, checked chunk by chunk against Apple's chunklist. A file of
+  another size is refused before anything is downloaded, one that differs is refused at the first
+  chunk that does, and so is any file where Apple gives no chunklist to check it against.
+- `opencore --add-dir DIR[,DEST]` copies a folder onto the image's volume, as `DEST` (a path from
+  its root), for files to use from Recovery. It refuses links, a folder larger than the image, a
+  file the image already has, and names FAT32 can't hold.
 - An OpenCore image made again over an existing one keeps its disk and partition GUIDs, so the
   firmware's boot entry for it still finds it (VMware's firmware otherwise boots macOS from the
   VM's disk without OpenCore).
-- `opencore --add-dir DIR[,DEST]` copies a folder onto the image's volume, as `DEST` (a path from
-  its root), for files to use from Recovery.
-- `offline-installer --print-urls` prints the URLs of the installer's package and its chunklist,
-  to download the package with a download manager, and `--package FILE` uses that file instead
-  of downloading the package: it is copied into the image and checked chunk by chunk against
-  Apple's chunklist as it is. A file of another size is refused before anything is downloaded,
-  and one that differs from the chunklist anywhere at the first chunk that does.
-- A download that breaks off (a response cut short, a failed request, a 5xx, a damaged chunk)
-  counts against the address its connection was on, and new connections go to the host's other
-  addresses first. In China some of the nodes Apple's CDN gives out end every response to a
-  recovery image early, while others send it whole.
-- Installers download over 4 connections at once (`--connections N`, 1 to 16; 1 downloads in
-  order on one, as before). Each connection fetches a run of the file's chunks and checks each
-  chunk against Apple's chunklist as it completes; a connection whose run is done takes the
-  second half of the longest run left, so none sits idle while another has chunks to fetch. A
-  file a parallel download left behind fills out of order: the next run checks it chunk by chunk
-  and fetches only the chunks that fail. A server that ignores ranges gets the download on one
-  connection.
+- On Windows the cache is `%LOCALAPPDATA%\reims-util` (unless `XDG_CACHE_HOME` is set), so
+  reims-util runs from PowerShell and cmd, which set no `HOME`, and shares one cache with Git
+  Bash. A cache Git Bash made before, `~/.cache/reims-util`, is no longer used: its files are
+  downloaded again, and you can delete it.
+- On Windows, with no `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY` set, downloads go through the
+  proxy set in Windows (Internet Options, or a proxy tool's "system proxy" switch), if it is one
+  address for all protocols. A setup script (PAC) is not read.
+- The tests build and run on Windows: the ones that run `install-macos.sh` or hold a file lock
+  as QEMU does run on Linux and macOS only.
 - reims-util's builds for Linux (x86-64 and arm64), macOS (Apple silicon) and Windows (x86-64)
   are published as GitHub releases: a nightly each day, a pre-release deleted 7 days after it is
   published, and a weekly each Monday, the latest release.
