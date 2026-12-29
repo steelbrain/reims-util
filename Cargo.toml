@@ -34,7 +34,9 @@ serde_json = "1.0.154"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
 tar = "0.4.46"
-ureq = "3.4.2"
+# win-system-proxy: on Windows, with no proxy in the environment, the proxy set in Windows
+# (Internet Options, or a proxy tool's "system proxy" switch). A PAC script is not read.
+ureq = { version = "3.4.2", features = ["win-system-proxy"] }
 # The OpenCore release (opencore/mod.rs): reading deflated entries only.
 zip = { version = "9.0.2", default-features = false, features = ["deflate-flate2"] }
 
