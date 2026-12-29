@@ -27,10 +27,6 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args = cli::Cli::parse();
-    parallel::CONNECTIONS.store(
-        args.connections.into(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
     let result = match args.command {
         Some(c) => cli::run(c, args.json),
         None if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !args.json => {

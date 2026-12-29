@@ -222,9 +222,7 @@ pub fn download(
         }
         Ok(())
     };
-    if let Some(chunks) = check.chunks().map(<[_]>::to_vec)
-        && parallel::connections() > 1
-    {
+    if let Some(chunks) = check.chunks().map(<[_]>::to_vec) {
         let total: u64 = chunks.iter().map(|(size, _)| *size as u64).sum();
         if d.size.is_some_and(|s| s != total) {
             bail!("{} is not the size its chunklist gives", d.url);

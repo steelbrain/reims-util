@@ -8,6 +8,10 @@
 //! it is on completes. So every connection keeps busy to the end, and a slow one holds up no more
 //! than the chunk it is fetching.
 //!
+//! A server or a network can refuse some of the connections and serve the others. One that gives
+//! up leaves its run to the rest, down to a single connection; the download fails when the last
+//! one gives up.
+//!
 //! A response that ends early leaves what it sent of its chunk with the connection, and the next
 //! request asks for the rest of that chunk: a network that cuts every connection off before a
 //! chunk's end still gets each chunk through, a piece at a time. A request that brings any byte
@@ -25,23 +29,13 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use ureq::Agent;
 
-/// How many connections a download with a chunklist uses (`--connections`). One downloads the
-/// file in order, on the sequential path.
-pub static CONNECTIONS: AtomicUsize = AtomicUsize::new(4);
-
-/// The most `--connections` takes.
-pub const MAX_CONNECTIONS: usize = 16;
-
-pub fn connections() -> usize {
-    CONNECTIONS
-        .load(Ordering::Relaxed)
-        .clamp(1, MAX_CONNECTIONS)
-}
+/// How many connections a download with a chunklist starts on.
+const CONNECTIONS: usize = 4;
 
 /// The server answered a range with the whole file: the download goes on one connection.
 #[derive(Debug)]
@@ -57,11 +51,25 @@ impl std::error::Error for NoRanges {}
 
 /// A connection's run: positions in [`Shared::todo`], `next` the chunk it is on and `end` the
 /// first it does not fetch. A connection out of work shortens another's `end` to take the rest.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Run {
     next: usize,
     end: usize,
+    /// The connection gave up: another takes the whole run.
+    gone: bool,
 }
+
+/// The error of a connection that had too many failed requests in a row ([`wait`]).
+#[derive(Debug)]
+struct GaveUp(String);
+
+impl fmt::Display for GaveUp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GaveUp {}
 
 struct Shared<'a> {
     chunks: &'a [(u32, [u8; 32])],
@@ -92,6 +100,31 @@ impl Shared<'_> {
     fn size(&self, chunk: usize) -> u64 {
         self.chunks[chunk].0 as u64
     }
+
+    /// Connection `me` ended with `e`. One that gave up while others go on leaves them its run;
+    /// anything else ends the download.
+    fn ended(&self, me: usize, e: anyhow::Error, r: &dyn Reporter) {
+        if e.is::<GaveUp>() {
+            let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+            runs[me].gone = true;
+            let left = runs.iter().filter(|run| !run.gone).count();
+            drop(runs);
+            if left > 0 {
+                let s = if left == 1 { "" } else { "s" };
+                r.note(&format!(
+                    "A connection gave up: going on with {left} connection{s}"
+                ));
+                return;
+            }
+        }
+        self.fail(e);
+    }
+}
+
+/// Whether `buf` holds only zeros, as the parts of a file no download has reached do.
+fn blank(buf: &[u8]) -> bool {
+    const ZEROS: [u8; 4096] = [0; 4096];
+    buf.chunks(ZEROS.len()).all(|c| c == &ZEROS[..c.len()])
 }
 
 /// Splits `count` positions into `n` runs of about the same length.
@@ -101,13 +134,24 @@ fn split(count: usize, n: usize) -> Vec<Run> {
         .map(|i| Run {
             next: count * i / n,
             end: count * (i + 1) / n,
+            gone: false,
         })
         .collect()
 }
 
-/// Gives connection `me`, whose run is done, the second half of the longest run another one has
-/// left. That connection keeps the chunk it is on, so a run of one chunk is not split.
+/// Gives connection `me`, whose run is done, what a connection that gave up left, or else the
+/// second half of the longest run another one has left. That connection keeps the chunk it is on,
+/// so a run of one chunk is not split.
 fn steal(runs: &mut [Run], me: usize) -> Option<Run> {
+    if let Some(left) = runs.iter_mut().find(|r| r.gone && r.next < r.end) {
+        let run = Run {
+            gone: false,
+            ..*left
+        };
+        left.end = left.next;
+        runs[me] = run;
+        return Some(run);
+    }
     let (victim, left) = runs
         .iter()
         .enumerate()
@@ -123,6 +167,7 @@ fn steal(runs: &mut [Run], me: usize) -> Option<Run> {
     runs[me] = Run {
         next: at,
         end: v.end,
+        gone: false,
     };
     Some(runs[me])
 }
@@ -197,7 +242,10 @@ pub fn download(
             progress::check(r)?;
             buf.resize(size as usize, 0);
             read_at(file, &mut buf, base + offsets[i])?;
-            if Sha256::digest(&buf)[..] == hash[..] {
+            // A file has its whole length from the start, so most of an early one is blank:
+            // passing over that is much faster than hashing it. (A chunk Apple made of zeros
+            // only is fetched again.)
+            if !blank(&buf) && Sha256::digest(&buf)[..] == hash[..] {
                 if !said {
                     r.step("Checking what is already downloaded");
                     said = true;
@@ -222,14 +270,15 @@ pub fn download(
         return Ok(());
     }
 
-    let n = connections().min(todo.len());
+    let n = CONNECTIONS.min(todo.len());
     let runs = split(todo.len(), n);
     let shared = Shared {
         chunks,
         offsets,
         todo,
         runs: Mutex::new(runs),
-        headers: RwLock::new(std::mem::take(&mut d.headers)),
+        // The download keeps its own: it goes on with them on one connection ([`NoRanges`]).
+        headers: RwLock::new(d.headers.clone()),
         good: AtomicU64::new(good),
         stop: AtomicBool::new(false),
         refused: AtomicBool::new(false),
@@ -241,6 +290,7 @@ pub fn download(
     }
 
     let mut refreshes = 0;
+    let mut refreshed_at = good;
     loop {
         std::thread::scope(|s| {
             for me in 0..n {
@@ -248,11 +298,11 @@ pub fn download(
                 let (url, ua, tries) = (&d.url, d.user_agent, d.tries);
                 s.spawn(move || {
                     if let Err(e) = fetch(agent, shared, me, url, ua, tries, total, file, base, r) {
-                        shared.fail(e);
+                        shared.ended(me, e, r);
                     }
                 });
             }
-            // Progress and cancelling, from this thread: the reporter's events come from one.
+            // Progress and cancelling, from this thread.
             let mut last = Instant::now();
             loop {
                 let running = shared
@@ -288,19 +338,33 @@ pub fn download(
             return Err(progress::Cancelled.into());
         }
         if shared.refused.swap(false, Ordering::SeqCst) {
-            refreshes += 1;
+            // Headers that ran out once chunks came with them (a token's hour is over) are no
+            // refusal in a row.
+            let now = shared.good.load(Ordering::Relaxed);
+            refreshes = if now > refreshed_at { 1 } else { refreshes + 1 };
+            refreshed_at = now;
             let Some(refresh) = d.refresh.as_mut() else {
                 bail!("{} refused the download", d.url);
             };
             if refreshes > 3 {
                 bail!("{} keeps refusing the download", d.url);
             }
+            d.headers = refresh()?;
             *shared
                 .headers
                 .write()
-                .unwrap_or_else(PoisonError::into_inner) = refresh()?;
+                .unwrap_or_else(PoisonError::into_inner) = d.headers.clone();
             shared.stop.store(false, Ordering::SeqCst);
-            // Each connection takes up its run where it left it.
+            // Each connection takes up its run where it left it, and one that gave up tries
+            // again.
+            for run in shared
+                .runs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter_mut()
+            {
+                run.gone = false;
+            }
             continue;
         }
         break;
@@ -313,16 +377,11 @@ pub fn download(
             shared.todo[run.next] + 1
         );
     }
-    d.headers = std::mem::take(
-        &mut *shared
-            .headers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner),
-    );
     Ok(())
 }
 
-/// One connection: fetches its run, then the runs it takes from others, until none is left.
+/// One connection: fetches its run, then the runs it takes from others, until none is left. With
+/// nothing to take it stays while others fetch, for the run of one that gives up.
 #[allow(clippy::too_many_arguments)]
 fn fetch(
     agent: &Agent,
@@ -353,7 +412,12 @@ fn fetch(
             } else {
                 match steal(&mut runs, me) {
                     Some(run) => run,
-                    None => return Ok(()),
+                    None if runs.iter().all(|run| run.next >= run.end) => return Ok(()),
+                    None => {
+                        drop(runs);
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
                 }
             }
         };
@@ -510,7 +574,10 @@ fn wait(
 ) -> Result<()> {
     *failures += 1;
     if *failures > tries {
-        bail!("{url}: {why} (gave up after {tries} tries; run again to resume)");
+        return Err(GaveUp(format!(
+            "{url}: {why} (gave up after {tries} tries; run again to resume)"
+        ))
+        .into());
     }
     let wait = Duration::from_secs((1u64 << (*failures).min(5)).min(30));
     let until = Instant::now() + wait;
@@ -679,6 +746,70 @@ mod tests {
         (nodes::agent(config, Fixed(vec![bad, good])), requests)
     }
 
+    /// A server that answers each request with what `answer` makes of its range's start and end
+    /// and its Cookie: the status line and headers after it, and the body.
+    fn answers(
+        mut answer: impl FnMut(usize, usize, &str) -> (String, Vec<u8>) + Send + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (mut range, mut cookie) = ((0, 0), String::new());
+                for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                    let line = line.unwrap_or_default().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.strip_prefix("range: bytes=") {
+                        let (a, b) = v.trim().split_once('-').unwrap();
+                        range = (a.parse().unwrap(), b.parse().unwrap());
+                    }
+                    if let Some(v) = line.strip_prefix("cookie: ") {
+                        cookie = v.trim().to_string();
+                    }
+                }
+                let (head, body) = answer(range.0, range.1, &cookie);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        url
+    }
+
+    /// A 206 of `data`'s bytes `a` to `b`.
+    fn part_of(data: &[u8], a: usize, b: usize) -> (String, Vec<u8>) {
+        (
+            format!(
+                "206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}",
+                data.len()
+            ),
+            data[a..=b].to_vec(),
+        )
+    }
+
+    /// An agent that goes straight to the server, whatever proxy the machine has.
+    fn direct() -> Agent {
+        Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .build()
+            .into()
+    }
+
+    fn run(next: usize, end: usize) -> Run {
+        Run {
+            next,
+            end,
+            gone: false,
+        }
+    }
+
     fn fixture(chunks: usize, chunk: usize) -> (Arc<Vec<u8>>, Chunklist) {
         let data: Vec<u8> = (0..chunks * chunk)
             .map(|i| (i * 7 + i / 251) as u8)
@@ -709,12 +840,11 @@ mod tests {
         let (url, _) = serve(data.clone(), chunk);
         let dest = temp("whole.bin");
         let _ = std::fs::remove_file(&dest);
-        CONNECTIONS.store(4, Ordering::SeqCst);
         let notes = Notes(Mutex::new(Vec::new()));
         let mut d = Download::new(&url, "test".into());
         d.size = Some(data.len() as u64);
         let mut check = ChunkCheck::new(list);
-        http::download(&http::agent(), d, Dest::File(&dest), &mut check, &notes).unwrap();
+        http::download(&direct(), d, Dest::File(&dest), &mut check, &notes).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), *data);
         let notes = notes.0.lock().unwrap();
         assert!(
@@ -742,12 +872,11 @@ mod tests {
             part[i * chunk..(i + 1) * chunk].copy_from_slice(&data[i * chunk..(i + 1) * chunk]);
         }
         std::fs::write(http::part_path(&dest), &part).unwrap();
-        CONNECTIONS.store(3, Ordering::SeqCst);
         let notes = Notes(Mutex::new(Vec::new()));
         let mut d = Download::new(&url, "test".into());
         d.size = Some(data.len() as u64);
         let mut check = ChunkCheck::new(list);
-        http::download(&http::agent(), d, Dest::File(&dest), &mut check, &notes).unwrap();
+        http::download(&direct(), d, Dest::File(&dest), &mut check, &notes).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), *data);
         // The missing half, plus what the cut responses wasted: never the chunks already there.
         let sent = sent.load(Ordering::SeqCst);
@@ -767,12 +896,11 @@ mod tests {
         let (url, sent) = serve_with(data.clone(), None, |_, len| len.min(20 << 10));
         let dest = temp("cut.bin");
         let _ = std::fs::remove_file(&dest);
-        CONNECTIONS.store(3, Ordering::SeqCst);
         let notes = Notes(Mutex::new(Vec::new()));
         let mut d = Download::new(&url, "test".into());
         d.size = Some(data.len() as u64);
         let mut check = ChunkCheck::new(list);
-        http::download(&http::agent(), d, Dest::File(&dest), &mut check, &notes).unwrap();
+        http::download(&direct(), d, Dest::File(&dest), &mut check, &notes).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), *data);
         // What each cut response sent is kept: only what a connection was sending when another
         // took the rest of its run is sent again.
@@ -791,7 +919,6 @@ mod tests {
         let (agent, bad) = bad_node_first(data.clone());
         let dest = temp("nodes.bin");
         let _ = std::fs::remove_file(&dest);
-        CONNECTIONS.store(4, Ordering::SeqCst);
         let notes = Notes(Mutex::new(Vec::new()));
         let mut d = Download::new("http://cdn.invalid/file", "test".into());
         d.size = Some(data.len() as u64);
@@ -824,33 +951,151 @@ mod tests {
     }
 
     #[test]
-    fn splits_evenly() {
-        assert_eq!(
-            split(10, 4),
-            vec![
-                Run { next: 0, end: 2 },
-                Run { next: 2, end: 5 },
-                Run { next: 5, end: 7 },
-                Run { next: 7, end: 10 }
-            ]
+    fn goes_on_with_the_connections_the_server_serves() {
+        let chunk = 64 << 10;
+        let (data, list) = fixture(16, chunk);
+        let all = data.clone();
+        // The second to fourth connections begin at chunks 4, 8 and 12: each is refused twice,
+        // which is as often as this download asks.
+        let mut refused = [0; 16];
+        let url = answers(move |a, b, _| {
+            let c = a / chunk;
+            if [4, 8, 12].contains(&c) && a % chunk == 0 && refused[c] < 2 {
+                refused[c] += 1;
+                return ("503 Service Unavailable".into(), Vec::new());
+            }
+            part_of(&all, a, b)
+        });
+        let dest = temp("refused.bin");
+        let _ = std::fs::remove_file(&dest);
+        let notes = Notes(Mutex::new(Vec::new()));
+        let mut d = Download::new(&url, "test".into());
+        d.tries = 1;
+        let mut check = ChunkCheck::new(list);
+        http::download(&direct(), d, Dest::File(&dest), &mut check, &notes).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+        let notes = notes.0.lock().unwrap();
+        for left in ["3 connections", "2 connections", "1 connection"] {
+            let note = format!("A connection gave up: going on with {left}");
+            assert!(notes.contains(&note), "{notes:?}");
+        }
+    }
+
+    #[test]
+    fn fails_once_every_connection_gave_up() {
+        let (data, list) = fixture(16, 64 << 10);
+        let url = answers(|_, _, _| ("503 Service Unavailable".into(), Vec::new()));
+        let dest = temp("none.bin");
+        let _ = std::fs::remove_file(&dest);
+        let mut d = Download::new(&url, "test".into());
+        d.size = Some(data.len() as u64);
+        d.tries = 1;
+        let mut check = ChunkCheck::new(list);
+        let notes = Notes(Mutex::new(Vec::new()));
+        let e = http::download(&direct(), d, Dest::File(&dest), &mut check, &notes).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("HTTP 503 (gave up after 1 tries; run again to resume)"),
+            "{e:#}"
         );
-        assert_eq!(
-            split(2, 4),
-            vec![Run { next: 0, end: 1 }, Run { next: 1, end: 2 }]
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn a_server_without_ranges_gets_the_headers_on_one_connection() {
+        let (data, list) = fixture(8, 64 << 10);
+        let all = data.clone();
+        let url = answers(move |_, _, cookie| {
+            if cookie == "assettoken=x" {
+                ("200 OK".into(), all.to_vec())
+            } else {
+                ("403 Forbidden".into(), Vec::new())
+            }
+        });
+        let dest = temp("whole-file.bin");
+        let _ = std::fs::remove_file(&dest);
+        let mut d = Download::new(&url, "test".into());
+        d.headers = vec![("Cookie".into(), "AssetToken=x".into())];
+        let mut check = ChunkCheck::new(list);
+        let notes = Notes(Mutex::new(Vec::new()));
+        http::download(&direct(), d, Dest::File(&dest), &mut check, &notes).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+        let notes = notes.0.lock().unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("downloading on one connection")),
+            "{notes:?}"
         );
     }
 
     #[test]
+    fn renews_headers_as_often_as_they_run_out() {
+        // Each token brings one chunk; the first three refusals in a row with nothing between
+        // them would end the download.
+        let chunk = 64 << 10;
+        let (data, list) = fixture(8, chunk);
+        let all = data.clone();
+        let mut used = std::collections::HashSet::new();
+        let url = answers(move |a, b, cookie| {
+            if !used.insert(cookie.to_string()) {
+                // Late, so that the chunk before it is in.
+                std::thread::sleep(Duration::from_millis(200));
+                return ("403 Forbidden".into(), Vec::new());
+            }
+            part_of(&all, a, b.min(a + chunk - 1))
+        });
+        let dest = temp("tokens.bin");
+        let _ = std::fs::remove_file(&dest);
+        let mut n = 0;
+        let mut refresh = || -> Result<Headers> {
+            n += 1;
+            Ok(vec![("Cookie".into(), format!("t={n}"))])
+        };
+        let mut d = Download::new(&url, "test".into());
+        d.headers = vec![("Cookie".into(), "t=0".into())];
+        d.refresh = Some(&mut refresh);
+        let mut check = ChunkCheck::new(list);
+        let notes = Notes(Mutex::new(Vec::new()));
+        http::download(&direct(), d, Dest::File(&dest), &mut check, &notes).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+        assert!(n > 3, "{n} renewals");
+    }
+
+    #[test]
+    fn a_chunk_of_zeros_is_blank() {
+        for len in [0, 1, 4095, 4096, 4097, 10_000] {
+            let mut b = vec![0u8; len];
+            assert!(blank(&b), "{len}");
+            if let Some(last) = b.last_mut() {
+                *last = 1;
+                assert!(!blank(&b), "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn splits_evenly() {
+        assert_eq!(
+            split(10, 4),
+            vec![run(0, 2), run(2, 5), run(5, 7), run(7, 10)]
+        );
+        assert_eq!(split(2, 4), vec![run(0, 1), run(1, 2)]);
+    }
+
+    #[test]
     fn steals_the_second_half_of_the_longest_run() {
-        let mut runs = vec![
-            Run { next: 3, end: 3 },
-            Run { next: 4, end: 10 },
-            Run { next: 12, end: 14 },
-        ];
-        assert_eq!(steal(&mut runs, 0), Some(Run { next: 7, end: 10 }));
-        assert_eq!(runs[1], Run { next: 4, end: 7 });
+        let mut runs = vec![run(3, 3), run(4, 10), run(12, 14)];
+        assert_eq!(steal(&mut runs, 0), Some(run(7, 10)));
+        assert_eq!(runs[1], run(4, 7));
+        // What a connection that gave up left goes first, and whole.
+        let mut runs = vec![run(3, 3), run(4, 10), run(12, 13)];
+        runs[2].gone = true;
+        assert_eq!(steal(&mut runs, 0), Some(run(12, 13)));
+        assert_eq!((runs[0], runs[2].next, runs[2].end), (run(12, 13), 12, 12));
+        assert_eq!(steal(&mut runs, 0), Some(run(7, 10)));
         // The chunk a connection is on stays with it.
-        let mut runs = vec![Run { next: 0, end: 0 }, Run { next: 5, end: 6 }];
+        let mut runs = vec![run(0, 0), run(5, 6)];
         assert_eq!(steal(&mut runs, 0), None);
     }
 }
