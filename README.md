@@ -76,7 +76,8 @@ name, and a raw disk image for anything else (`.img`). Beside it go `OVMF_CODE.f
 `OVMF_VARS.fd`, with OVMF's licenses. What goes in them is downloaded from pinned sources
 (OpenCore's release and a commit of its picker icons and boot chime, OcBinaryData, from GitHub;
 OVMF from Arch Linux's `edk2-ovmf` package), checked against the hashes reims-util knows, and
-cached in `~/.cache/reims-util`, so it's only downloaded once.
+cached in `~/.cache/reims-util` (on Windows `%LOCALAPPDATA%\reims-util`), so it's only
+downloaded once.
 
 Each image gets a Mac identity of its own: a serial number, logic board serial (MLB), system UUID
 and ROM, which it prints when it's done. Keep them if you'll want the same identity in another

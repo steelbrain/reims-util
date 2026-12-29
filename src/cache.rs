@@ -1,5 +1,6 @@
 //! Files fetched once and kept: the OpenCore release, OcBinaryData and the OVMF package, each
-//! pinned to its SHA-256, under `$XDG_CACHE_HOME/reims-util` (`~/.cache/reims-util`).
+//! pinned to its SHA-256, under `$XDG_CACHE_HOME/reims-util` (`~/.cache/reims-util`; on Windows
+//! `%LOCALAPPDATA%\reims-util`).
 //!
 //! A pinned file can have more than one source, each serving the same bytes. They are tried in
 //! order, and the pinned SHA-256 decides: a source that fails, or whose file has another hash,
@@ -18,11 +19,18 @@ use ureq::Agent;
 const FAILOVER_TRIES: u32 = 2;
 
 pub fn dir() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        Some(v) => PathBuf::from(v),
-        None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".cache"),
-    };
-    Ok(base.join("reims-util"))
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    if let Some(v) = var("XDG_CACHE_HOME") {
+        return Ok(PathBuf::from(v).join("reims-util"));
+    }
+    // Windows keeps a user's caches in their local application data, and a shell there sets no
+    // HOME (PowerShell, cmd) or one of its own (Git Bash, MSYS2): this one folder serves them all.
+    #[cfg(windows)]
+    if let Some(v) = var("LOCALAPPDATA") {
+        return Ok(PathBuf::from(v).join("reims-util"));
+    }
+    let home = var("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".cache").join("reims-util"))
 }
 
 pub struct Pinned {

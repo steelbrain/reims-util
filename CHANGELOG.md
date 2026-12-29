@@ -4,6 +4,9 @@
 
 - The tests build and run on Windows: the ones that run `install-macos.sh` or hold a file lock
   as QEMU does run on Linux and macOS only.
+- On Windows the cache is `%LOCALAPPDATA%\reims-util` (unless `XDG_CACHE_HOME` is set), so
+  reims-util runs from PowerShell and cmd, which set no `HOME`, and shares one cache with Git
+  Bash.
 - reims-util's builds for Linux (x86-64 and arm64), macOS (Apple silicon) and Windows (x86-64)
   are published as GitHub releases: a nightly each day, a pre-release deleted 7 days after it is
   published, and a weekly each Monday, the latest release.
