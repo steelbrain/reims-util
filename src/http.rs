@@ -24,8 +24,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use ureq::Agent;
 use ureq::unversioned::resolver::DefaultResolver;
+use ureq::{Agent, Proxy};
 
 /// The most each request asks for.
 pub const SEGMENT: u64 = 64 << 20;
@@ -44,8 +44,16 @@ pub fn agent() -> Agent {
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .user_agent(concat!("reims-util/", env!("CARGO_PKG_VERSION")))
+        .proxy(Proxy::try_from_env().filter(names_a_host))
         .build();
     nodes::agent(config, DefaultResolver::default())
+}
+
+/// Whether `p` can be connected to. Windows writes a proxy set for one protocol alone as
+/// `http=host:port` or `socks=host:port`, and ureq takes all before the port for the host, a name
+/// no server has: such a proxy is left out, and downloads go straight to the server.
+fn names_a_host(p: &Proxy) -> bool {
+    !p.host().contains('=')
 }
 
 /// A whole small response: a catalog, a chunklist, a release's manifest.
@@ -509,6 +517,23 @@ pub fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The proxies Windows can hold, as ureq reads them from its registry: with `http://` before
+    /// what is there.
+    #[test]
+    fn a_proxy_for_one_protocol_is_left_out() {
+        for (set, usable) in [
+            ("127.0.0.1:7890", true),
+            ("proxy.example.com:8080", true),
+            ("http=127.0.0.1:7890", false),
+            ("socks=127.0.0.1:1080", false),
+        ] {
+            let p = Proxy::new(&format!("http://{set}")).unwrap();
+            assert_eq!(names_a_host(&p), usable, "{set}");
+        }
+        // Two protocols' are no address at all, and ureq leaves them out itself.
+        assert!(Proxy::new("http://http=127.0.0.1:7890;https=127.0.0.1:7890").is_err());
+    }
 
     #[test]
     fn parses_content_range() {
