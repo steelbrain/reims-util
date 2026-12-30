@@ -363,7 +363,9 @@ pub fn download(
                 continue;
             }
             401 | 403 if d.refresh.is_some() && failures < 3 => {
-                failures += 1;
+                if nodes::refused() != Some(true) {
+                    failures += 1;
+                }
                 if let Some(f) = d.refresh.as_mut() {
                     d.headers = f()?;
                 }
@@ -375,7 +377,15 @@ pub fn download(
                 retry_or_fail(&mut failures, d.tries, &format!("HTTP {status}"), &d.url, r)?;
                 continue;
             }
-            _ => bail!("{} answered HTTP {status}", d.url),
+            _ => match nodes::refused() {
+                None => bail!("{} answered HTTP {status}", d.url),
+                Some(true) => continue,
+                Some(false) => {
+                    failures += 1;
+                    retry_or_fail(&mut failures, d.tries, &format!("HTTP {status}"), &d.url, r)?;
+                    continue;
+                }
+            },
         }
 
         file.seek(SeekFrom::Start(base + have))?;

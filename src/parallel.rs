@@ -88,6 +88,8 @@ struct Shared<'a> {
     stop: AtomicBool,
     /// The server refused the headers (401, 403): the round ends for new ones.
     refused: AtomicBool,
+    /// A refusal was another CDN's node's first ([`nodes::refused`]): the next round has others.
+    moved_off: AtomicBool,
     bad_chunks: AtomicU32,
     error: Mutex<Option<anyhow::Error>>,
 }
@@ -288,6 +290,7 @@ pub fn download(
         noted: AtomicU32::new(0),
         stop: AtomicBool::new(false),
         refused: AtomicBool::new(false),
+        moved_off: AtomicBool::new(false),
         bad_chunks: AtomicU32::new(0),
         error: Mutex::new(None),
     };
@@ -356,8 +359,12 @@ pub fn download(
         }
         if shared.refused.swap(false, Ordering::SeqCst) {
             // Headers that ran out once chunks came with them (a token's hour is over) are no
-            // refusal in a row.
-            refreshes = if now > refreshed_at { 1 } else { refreshes + 1 };
+            // refusal in a row, nor is a node's that the next round goes past.
+            let moved_off = shared.moved_off.swap(false, Ordering::SeqCst);
+            refreshes = match now > refreshed_at {
+                true => 1,
+                false => refreshes + u32::from(!moved_off),
+            };
             refreshed_at = now;
             let Some(refresh) = d.refresh.as_mut() else {
                 bail!("{} refused the download", d.url);
@@ -500,6 +507,9 @@ fn fetch(
             }
             200 => return Err(NoRanges.into()),
             401 | 403 => {
+                if nodes::refused() == Some(true) {
+                    s.moved_off.store(true, Ordering::SeqCst);
+                }
                 s.refused.store(true, Ordering::SeqCst);
                 s.stop.store(true, Ordering::SeqCst);
                 return Ok(());
@@ -509,7 +519,14 @@ fn fetch(
                 wait(s, &mut failures, tries, &format!("HTTP {status}"), url, r)?;
                 continue;
             }
-            status => bail!("{url} answered HTTP {status}"),
+            status => match nodes::refused() {
+                None => bail!("{url} answered HTTP {status}"),
+                Some(true) => continue,
+                Some(false) => {
+                    wait(s, &mut failures, tries, &format!("HTTP {status}"), url, r)?;
+                    continue;
+                }
+            },
         }
 
         let mut body = resp.into_body().into_reader();
@@ -756,16 +773,42 @@ mod tests {
         }
     }
 
+    /// Resolves names as China's name servers do: a recovery image's to nodes that break every
+    /// response off, which are Kingsoft's; and the other CDNs' names to nodes of theirs.
+    #[derive(Debug)]
+    struct China {
+        kingsoft: Vec<SocketAddr>,
+        qtlcdn: SocketAddr,
+        akamai: SocketAddr,
+    }
+
+    impl Resolver for China {
+        fn resolve(
+            &self,
+            uri: &Uri,
+            config: &Config,
+            timeout: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let nodes = match uri.host().unwrap() {
+                "appledownload.qtlcdn.com" => vec![self.qtlcdn],
+                "oscdn.apple.com.edgesuite.net" => vec![self.akamai],
+                _ => self.kingsoft.clone(),
+            };
+            Fixed(nodes).resolve(uri, config, timeout)
+        }
+    }
+
+    fn addr(url: &str) -> SocketAddr {
+        let addr = url.trim_start_matches("http://");
+        addr.trim_end_matches("/file").parse().unwrap()
+    }
+
     /// An agent for a name that resolves to a node that breaks every response off, then to one
     /// that serves `data`. Returns it and how many requests the bad node had.
     fn bad_node_first(data: Arc<Vec<u8>>) -> (Agent, Arc<AtomicU64>) {
         let (bad, requests) = breaks_off(data.len());
         let (good, _) = serve_with(data, None, |_, len| len);
-        let good = good
-            .trim_start_matches("http://")
-            .trim_end_matches("/file")
-            .parse()
-            .unwrap();
+        let good = addr(&good);
         let config = Agent::config_builder()
             .http_status_as_error(false)
             .proxy(None)
@@ -989,6 +1032,58 @@ mod tests {
             notes.iter().any(|n| n.contains("broke the download off")),
             "{notes:?}"
         );
+    }
+
+    /// Two of Kingsoft's nodes break off, Qtlcdn's refuses the file with `status`, as it would
+    /// once Apple left that CDN, and Akamai's serves it: the download goes on there, checked or on
+    /// one connection.
+    fn goes_past_a_cdn_that_refuses(status: &'static str) {
+        let (data, list) = fixture(16, 64 << 10);
+        let (bad, refusals) = (breaks_off(data.len()).0, Arc::new(AtomicU64::new(0)));
+        for checked in [true, false] {
+            let asked = refusals.clone();
+            asked.store(0, Ordering::SeqCst);
+            let refuses = answers(move |_, _, _| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                (status.into(), Vec::new())
+            });
+            let names = China {
+                kingsoft: vec![bad, breaks_off(data.len()).0],
+                qtlcdn: addr(&refuses),
+                akamai: addr(&serve_with(data.clone(), None, |_, len| len).0),
+            };
+            let config = Agent::config_builder()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build();
+            let dest = temp(&format!("refuses-{checked}-{}.bin", &status[..3]));
+            let _ = std::fs::remove_file(&dest);
+            let mut refresh = || -> Result<Headers> { Ok(Vec::new()) };
+            let mut d = Download::new(&format!("http://{}/file", nodes::RECOVERY), "test".into());
+            d.size = Some(data.len() as u64);
+            d.refresh = Some(&mut refresh);
+            let agent = nodes::agent(config, names);
+            let notes = Notes(Mutex::new(Vec::new()));
+            let check: &mut dyn http::Check = match checked {
+                true => &mut ChunkCheck::new(list.clone()),
+                false => &mut http::NoCheck,
+            };
+            http::download(&agent, d, Dest::File(&dest), check, &notes).unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), *data);
+            // Each connection can have asked before one was refused; none asks again.
+            let refusals = refusals.load(Ordering::SeqCst);
+            assert!((1..=4).contains(&refusals), "{refusals} refusals");
+        }
+    }
+
+    #[test]
+    fn goes_past_a_cdn_that_no_longer_has_the_file() {
+        goes_past_a_cdn_that_refuses("404 Not Found");
+    }
+
+    #[test]
+    fn goes_past_a_cdn_that_refuses_the_token() {
+        goes_past_a_cdn_that_refuses("403 Forbidden");
     }
 
     #[test]

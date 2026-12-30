@@ -34,7 +34,7 @@ use ureq::unversioned::transport::{
 use ureq::{Agent, Error, Timeout};
 
 /// Apple's name for recovery images.
-const RECOVERY: &str = "oscdn.apple.com";
+pub const RECOVERY: &str = "oscdn.apple.com";
 /// The CDN that [`RECOVERY`] is an alias of outside China. It has the files for any client, but is
 /// slow from China.
 const AKAMAI: &str = "oscdn.apple.com.edgesuite.net";
@@ -52,6 +52,9 @@ const ASK_AGAIN_SECS: u64 = 60;
 
 /// Each address a connection broke off on, and how many times.
 static STRIKES: Mutex<Vec<(SocketAddr, u32)>> = Mutex::new(Vec::new());
+/// The addresses that connections go to and that are none of the host's own: another CDN's
+/// ([`Nodes::elsewhere`]).
+static ELSEWHERE: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, Debug)]
 struct Node {
@@ -110,6 +113,21 @@ pub fn strike() -> Option<SocketAddr> {
         }
     };
     (n == 1 && node.others).then_some(node.addr)
+}
+
+/// The server refused a request (a 4xx). `None` where that was one of the host's own nodes, whose
+/// word on the file is final. Another CDN's node may not have the file, or no longer: the refusal
+/// counts against it, and the download goes on. Then `Some` of whether that is its first count.
+pub fn refused() -> Option<bool> {
+    let addr = NODE.get()?.addr;
+    let elsewhere = ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner);
+    elsewhere.contains(&addr).then(|| {
+        strike();
+        count(
+            &STRIKES.lock().unwrap_or_else(PoisonError::into_inner),
+            &addr,
+        ) == 1
+    })
 }
 
 /// Whether a read ended because the request's time was up. A slow connection, not a bad node,
@@ -209,6 +227,9 @@ impl<R: Resolver> Resolver for Nodes<R> {
         let mut addrs = Vec::new();
         if uri.host() == Some(RECOVERY) && bad >= answer.len().min(2) {
             addrs = self.elsewhere(uri, &answer, config);
+            let mut elsewhere = ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner);
+            elsewhere.retain(|a| !answer.contains(a) && !addrs.contains(a));
+            elsewhere.extend(addrs.iter().filter(|a| !answer.contains(a)));
         }
         for a in answer.iter() {
             if !addrs.contains(a) {
