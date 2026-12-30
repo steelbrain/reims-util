@@ -12,7 +12,8 @@
 //! The addresses of one answer are one CDN's, and all of them can be bad. In China, Apple's name
 //! for recovery images is an alias of one CDN's name or of another's by turns, and name servers
 //! keep the one they got for up to ten minutes. So once two of its addresses are bad, connections
-//! go to the other CDNs first ([`Nodes::elsewhere`]).
+//! go to the other CDNs first ([`Nodes::elsewhere`]): to nodes in China only where the name server
+//! gave one there itself.
 //!
 //! For any other host, a download fails when every address is bad. The same is true behind a
 //! proxy, which picks the node itself.
@@ -37,6 +38,9 @@ const RECOVERY: &str = "oscdn.apple.com";
 const AKAMAI: &str = "oscdn.apple.com.edgesuite.net";
 /// One of the CDNs that [`RECOVERY`] is an alias of in China. Its nodes are all there.
 const QTLCDN: &str = "appledownload.qtlcdn.com";
+/// The other one, whose nodes there break recovery images off. Only its addresses are of use here:
+/// they show an answer that is China's.
+const KINGSOFT: &str = "oscdn.apple.com.download.ks-cdn.com";
 
 /// Each address a connection broke off on, and how many times.
 static STRIKES: Mutex<Vec<(SocketAddr, u32)>> = Mutex::new(Vec::new());
@@ -114,7 +118,10 @@ impl<R: Resolver> Nodes<R> {
     /// that does not resolve adds none.
     ///
     /// Where `answer` is Akamai's there is no other CDN to go to: a network that breaks
-    /// connections off outside China is no reason to go to nodes in China.
+    /// connections off outside China is no reason to go to nodes in China. An answer that shares no
+    /// address with Akamai's is not China's for that: Akamai's changes every 20 s, and its name may
+    /// not resolve. China's is one that shares an address with a Chinese CDN's own name, which that
+    /// CDN alone gives out. In doubt the other nodes are Akamai's, which serve any client.
     fn elsewhere(
         &self,
         uri: &Uri,
@@ -129,11 +136,17 @@ impl<R: Resolver> Nodes<R> {
                 .and_then(|uri| self.0.resolve(&uri, config, timeout).ok())
                 .map_or_else(Vec::new, |addrs| addrs.to_vec())
         };
+        let has = |nodes: &[SocketAddr]| answer.iter().any(|a| nodes.contains(a));
         let akamai = ask(AKAMAI);
-        if answer.iter().any(|a| akamai.contains(a)) {
+        if has(&akamai) {
             return Vec::new();
         }
-        [ask(QTLCDN), akamai].concat()
+        let qtlcdn = ask(QTLCDN);
+        if has(&qtlcdn) || has(&ask(KINGSOFT)) {
+            [qtlcdn, akamai].concat()
+        } else {
+            akamai
+        }
     }
 }
 
@@ -298,6 +311,7 @@ mod tests {
         );
         let names = Nodes(Names(vec![
             (RECOVERY, bad.clone()),
+            (KINGSOFT, bad.clone()),
             (QTLCDN, china.clone()),
             (AKAMAI, akamai.clone()),
         ]));
@@ -330,6 +344,25 @@ mod tests {
     }
 
     #[test]
+    fn goes_to_no_node_in_china_where_akamais_answer_is_not_to_be_had() {
+        let (china, kingsoft) = (nodes("192.0.2.140", 1), nodes("192.0.2.141", 1));
+        let (answer, now) = (nodes("192.0.2.150", 2), nodes("192.0.2.160", 2));
+        let mut all = vec![
+            (RECOVERY, answer.clone()),
+            (KINGSOFT, kingsoft),
+            (QTLCDN, china),
+        ];
+        breaks_off(answer[0]);
+        breaks_off(answer[1]);
+        // Akamai's name does not resolve.
+        assert_eq!(resolve(&Nodes(Names(all.clone())), RECOVERY), answer);
+        // Akamai's answer changed since.
+        all.push((AKAMAI, now.clone()));
+        let expected = [&now[..], &answer].concat();
+        assert_eq!(resolve(&Nodes(Names(all)), RECOVERY), expected);
+    }
+
+    #[test]
     fn keeps_to_the_hosts_own_nodes_without_other_names() {
         let (china, own, bad) = (
             nodes("192.0.2.60", 1),
@@ -340,6 +373,7 @@ mod tests {
         let names = Nodes(Names(vec![
             ("swcdn.apple.com", own.clone()),
             (RECOVERY, bad.clone()),
+            (KINGSOFT, bad.clone()),
             (QTLCDN, china.clone()),
         ]));
         breaks_off(own[0]);
@@ -360,6 +394,7 @@ mod tests {
         );
         let names = Nodes(Names(vec![
             (RECOVERY, bad.clone()),
+            (KINGSOFT, bad.clone()),
             (QTLCDN, china.clone()),
             (AKAMAI, akamai.clone()),
         ]));
