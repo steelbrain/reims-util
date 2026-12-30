@@ -211,8 +211,9 @@ your network refuses some of the connections, the download goes on with the othe
 
 Apple's CDN gives several addresses, and some can be bad: in China, some send only the first
 mebibyte of a recovery image, or nothing. When a connection breaks off, the next ones go to the
-other addresses first. If every address is bad, the download fails: use a proxy or another DNS
-server.
+other addresses first. Once two of a recovery image's addresses are bad, they go to the other
+CDNs Apple uses for these images. If every address is bad, the download fails: use a proxy or
+another DNS server.
 
 ### Proxies
 

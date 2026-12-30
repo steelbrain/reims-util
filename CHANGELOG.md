@@ -12,6 +12,9 @@
   counts against its address, and new connections go to the host's other addresses first. In
   China some of the nodes Apple's CDN gives out end every response to a recovery image early,
   while others send it whole.
+- Once two of a recovery image's addresses are bad, downloads go to the other CDNs Apple uses for
+  these images. In China Apple's name for them is one CDN or another by turns, and the nodes of
+  one of them end every response early.
 - `offline-installer --print-urls` prints the URLs of the installer's package and its chunklist,
   to download the package with a download manager, and `--package FILE` copies that file into the
   image instead of downloading it, checked chunk by chunk against Apple's chunklist. A file of
