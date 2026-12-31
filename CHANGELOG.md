@@ -17,6 +17,10 @@
   one of them end every response early. Only a download whose name server gave a node in China
   goes to other nodes there. If a node of another CDN refuses the file, the download goes on to
   the next.
+- An OpenCore image named `.vmdk` is written as VMware attaches it: the raw image as
+  `<name>-flat.vmdk` and VMware's descriptor of it (`monolithicFlat`) as `<name>.vmdk`.
+  `offline-installer --vmdk` writes such a descriptor beside the installer image, naming the
+  image where it is, so nothing is copied.
 - `offline-installer --print-urls` prints the URLs of the installer's package and its chunklist,
   to download the package with a download manager, and `--package FILE` copies that file into the
   image instead of downloading it, checked chunk by chunk against Apple's chunklist. A file of

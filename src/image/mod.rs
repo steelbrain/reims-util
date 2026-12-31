@@ -1,5 +1,5 @@
 //! Disk images: GPT disks of FAT32 and HFS Plus volumes holding given files, written as a raw
-//! image or as qcow2.
+//! image, as qcow2, or as a raw image with VMware's descriptor of it (vmdk.rs).
 //!
 //! A disk is made as the byte ranges it holds ([`Disk`]): the volumes' structures and small files
 //! in memory, and room for big files that are downloaded into the image where they belong
@@ -10,6 +10,7 @@ pub mod fat32;
 pub mod gpt;
 pub mod hfsplus;
 pub mod qcow2;
+pub mod vmdk;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::{File, OpenOptions};
@@ -21,13 +22,17 @@ use std::path::Path;
 pub enum Format {
     Raw,
     Qcow2,
+    /// A raw image, `<name>-flat.vmdk`, and VMware's descriptor of it, `<name>.vmdk`.
+    Vmdk,
 }
 
 impl Format {
-    /// qcow2 for a `.qcow2` path, raw for any other (`.img`, `.raw`).
+    /// qcow2 for a `.qcow2` path, VMware's for a `.vmdk` one, raw for any other (`.img`,
+    /// `.raw`).
     pub fn for_path(p: &Path) -> Format {
         match p.extension().and_then(|e| e.to_str()) {
             Some(e) if e.eq_ignore_ascii_case("qcow2") => Format::Qcow2,
+            Some(e) if e.eq_ignore_ascii_case("vmdk") => Format::Vmdk,
             _ => Format::Raw,
         }
     }
@@ -268,12 +273,16 @@ fn serial() -> Result<u32> {
 /// disk; a qcow2 image's first cluster is read where it is stored uncompressed.
 pub fn existing_ids(path: &Path, format: Format) -> Option<Ids> {
     use std::io::Read;
+    let path = match format {
+        Format::Vmdk => vmdk::flat_path(path),
+        Format::Raw | Format::Qcow2 => path.to_path_buf(),
+    };
     let mut f = File::open(path).ok()?;
     // The primary header (LBA 1) and the first entry of its table, which starts at LBA 2 on
     // the disks made here, read where the image keeps byte 0 of the disk.
     let base = match format {
         Format::Qcow2 => qcow2::first_cluster(&mut f)?,
-        Format::Raw => 0,
+        Format::Raw | Format::Vmdk => 0,
     };
     let mut head = vec![0u8; 3 * gpt::SECTOR as usize];
     f.seek(SeekFrom::Start(base)).ok()?;
@@ -294,6 +303,12 @@ pub fn existing_ids(path: &Path, format: Format) -> Option<Ids> {
 /// Writes `disk` to `path` in `format`, through a `.part` file renamed over it. A raw image is
 /// sparse where the disk is zero.
 pub fn write(disk: &Disk, path: &Path, format: Format) -> Result<()> {
+    if format == Format::Vmdk {
+        // The descriptor goes last, so it never names an image that is not all there.
+        let flat = vmdk::flat_path(path);
+        write(disk, &flat, Format::Raw)?;
+        return vmdk::write_descriptor(path, &flat, disk.size);
+    }
     disk.check()?;
     create_parent(path)?;
     let part = crate::http::part_path(path);
@@ -305,7 +320,7 @@ pub fn write(disk: &Disk, path: &Path, format: Format) -> Result<()> {
             qcow2::write(&bytes, &mut w)?;
             w.flush()?;
         }
-        Format::Raw => {
+        Format::Raw | Format::Vmdk => {
             f.set_len(disk.size)?;
             disk.write_bytes(&mut f)?;
         }
@@ -370,7 +385,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("reims-util-ids-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let files = vec![("EFI/OC/a".to_string(), Data::Bytes(vec![1u8; 100]))];
-        for name in ["d.img", "d.qcow2"] {
+        for name in ["d.img", "d.qcow2", "d.vmdk"] {
             let path = dir.join(name);
             let format = Format::for_path(&path);
             assert_eq!(existing_ids(&path, format), None, "{name}");
