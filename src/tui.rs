@@ -272,6 +272,7 @@ impl App {
                     show_picker: form.toggle(8),
                     add_kext: Vec::new(),
                     add_dir: Vec::new(),
+                    merge_config: Vec::new(),
                     _retired: 0,
                     no_ovmf: !form.toggle(3),
                     ovmf_dir: None,

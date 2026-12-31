@@ -122,6 +122,10 @@ pub struct OpencoreArgs {
     /// folder's own name), such as scripts to run from Recovery. Repeat it for more
     #[arg(long = "add-dir", value_name = "DIR[,DEST]", value_parser = opencore::parse_dir)]
     pub add_dir: Vec<opencore::AddDir>,
+    /// A plist whose keys go over the made config.plist last: a dictionary merges key by key,
+    /// anything else (a value, an array) replaces. Repeat it for more, merged in the order given
+    #[arg(long = "merge-config", value_name = "PLIST")]
+    pub merge_config: Vec<PathBuf>,
     /// Accepted and ignored: --no-apv-arm64-port and --no-video, whose kexts images no longer
     /// carry
     #[arg(
@@ -397,6 +401,15 @@ pub fn opencore_options(a: &OpencoreArgs) -> Result<opencore::Options> {
                 .unwrap_or_else(|| PathBuf::from("."))
         }))
     };
+    let mut merge = plist::Dictionary::new();
+    for p in &a.merge_config {
+        let v: plist::Value =
+            plist::from_file(p).with_context(|| format!("read {}", p.display()))?;
+        let d = v
+            .into_dictionary()
+            .with_context(|| format!("{} is not a dictionary", p.display()))?;
+        config::merge(&mut merge, &d);
+    }
     Ok(opencore::Options {
         output: a.output.clone(),
         config: config::Options {
@@ -409,6 +422,7 @@ pub fn opencore_options(a: &OpencoreArgs) -> Result<opencore::Options> {
             hide_vm: !a.show_vm,
             graphical_picker: !a.text_picker,
             show_picker: a.show_picker,
+            merge,
         },
         add_kexts: a.add_kext.clone(),
         add_dirs: a.add_dir.clone(),

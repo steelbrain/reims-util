@@ -17,6 +17,9 @@
   one of them end every response early. Only a download whose name server gave a node in China
   goes to other nodes there. If a node of another CDN refuses the file, the download goes on to
   the next.
+- `opencore --merge-config PLIST` puts a plist's keys over the made config.plist last:
+  dictionaries merge key by key, and anything else replaces what was there. It can be given more
+  than once, merged in order.
 - `offline-installer --print-urls` prints the URLs of the installer's package and its chunklist,
   to download the package with a download manager, and `--package FILE` copies that file into the
   image instead of downloading it, checked chunk by chunk against Apple's chunklist. A file of
