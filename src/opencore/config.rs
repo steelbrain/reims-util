@@ -21,7 +21,9 @@
 //! - optionally, the kernel's `kern.hv_vmm_present` swapped with `kern.hibernatecount`, so macOS
 //!   does not see it runs in a VM and lets iCloud and the App Store sign in;
 //! - the picker hidden, so OpenCore boots the default entry, unless asked to show it;
-//! - the SMBIOS identity (smbios.rs), and the picker's timeout and boot arguments.
+//! - the SMBIOS identity (smbios.rs), and the picker's timeout and boot arguments;
+//! - last, the keys of any plist given with `--merge-config` ([`merge`]), for what a VM other
+//!   than q35 on KVM needs, such as VMware's.
 
 use super::added;
 use super::smbios::Smbios;
@@ -71,6 +73,8 @@ pub struct Options {
     pub graphical_picker: bool,
     /// The picker at every boot, or none: OpenCore boots the default entry.
     pub show_picker: bool,
+    /// Keys put over the made config last ([`merge`]): empty for none.
+    pub merge: Dictionary,
 }
 
 /// `--prev-lang`'s value, trimmed: empty for none, or a language, a colon and a keyboard
@@ -280,9 +284,26 @@ pub fn make(sample: &[u8], o: &Options, added: &[added::Kext]) -> Result<Vec<u8>
     set(c, &["UEFI"], "Drivers", Value::Array(entries))?;
     set(c, &["UEFI"], "ReservedMemory", Value::Array(vec![]))?;
 
+    merge(c, &o.merge);
+
     let mut out = Vec::new();
     root.to_writer_xml(&mut out).context("write config.plist")?;
     Ok(out)
+}
+
+/// Puts `over`'s keys into `base`: a dictionary both have is merged the same way, key by key,
+/// and anything else of `over`'s (a value, an array) takes the place of `base`'s. So a plist of
+/// `PlatformInfo > Generic > ProcessorType` changes that one key, and one of `UEFI >
+/// ReservedMemory` gives the whole list.
+pub fn merge(base: &mut Dictionary, over: &Dictionary) {
+    for (k, v) in over {
+        match (base.get_mut(k), v) {
+            (Some(Value::Dictionary(b)), Value::Dictionary(o)) => merge(b, o),
+            _ => {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+    }
 }
 
 /// The Apple NVRAM variables the image sets. A language is only set when one is asked for: left
@@ -578,7 +599,58 @@ mod tests {
             hide_vm: true,
             graphical_picker: true,
             show_picker: false,
+            merge: Dictionary::new(),
         }
+    }
+
+    /// A merged dictionary changes the keys it has and keeps the others; an array or a value
+    /// replaces what was there, and a key the config lacks is added.
+    #[test]
+    fn a_merged_plist_changes_only_its_keys() {
+        let dict = |xml: &str| -> Dictionary {
+            plist::from_bytes::<Value>(
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{xml}</plist>"
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+            .into_dictionary()
+            .unwrap()
+        };
+        let mut base = dict(
+            "<dict><key>Booter</key><dict><key>Quirks</key><dict>\
+             <key>ProtectUefiServices</key><false/><key>SetupVirtualMap</key><false/>\
+             </dict></dict><key>UEFI</key><dict><key>ReservedMemory</key><array>\
+             <string>old</string></array><key>Audio</key><dict><key>AudioDevice</key>\
+             <string></string></dict></dict></dict>",
+        );
+        let over = dict(
+            "<dict><key>Booter</key><dict><key>Quirks</key><dict>\
+             <key>ProtectUefiServices</key><true/></dict></dict><key>UEFI</key><dict>\
+             <key>ReservedMemory</key><array><string>a</string><string>b</string></array>\
+             <key>Output</key><dict><key>Resolution</key><string>1440x900@32</string></dict>\
+             </dict></dict>",
+        );
+        merge(&mut base, &over);
+        let at = |path: &[&str]| -> Value {
+            let mut v = Value::Dictionary(base.clone());
+            for k in path {
+                v = v.as_dictionary().unwrap().get(k).unwrap().clone();
+            }
+            v
+        };
+        assert_eq!(
+            at(&["Booter", "Quirks", "ProtectUefiServices"]),
+            true.into()
+        );
+        assert_eq!(at(&["Booter", "Quirks", "SetupVirtualMap"]), false.into());
+        assert_eq!(
+            at(&["UEFI", "ReservedMemory"]),
+            Value::Array(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(at(&["UEFI", "Audio", "AudioDevice"]), "".into());
+        assert_eq!(at(&["UEFI", "Output", "Resolution"]), "1440x900@32".into());
     }
 
     #[test]

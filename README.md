@@ -119,6 +119,18 @@ What's in the image, and why:
 arguments, and `--verbose-boot` shows the kernel's messages while it boots.
 `reims-util opencore --help` lists the rest.
 
+#### Changing config.plist
+
+`--merge-config` puts the keys of a plist of your own over the config.plist reims-util makes, for
+what a VM other than q35 on KVM needs. A dictionary merges key by key, so a plist that sets
+`Booter > Quirks > ProtectUefiServices` changes that key and keeps the others; anything else, a
+value or an array, takes the place of what was there, so one that gives `UEFI > ReservedMemory`
+gives the whole list. Repeat it for more plists, merged in the order you give them.
+
+```sh
+reims-util opencore -o OpenCore.qcow2 --merge-config mine.plist
+```
+
 #### Adding kexts
 
 `--add-kext` puts a kext bundle of your own in the image. Repeat it for more: they load in the
