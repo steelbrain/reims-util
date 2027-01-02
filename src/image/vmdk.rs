@@ -1,8 +1,9 @@
 //! VMware's disk descriptor for a raw image (`createType="monolithicFlat"`): a few lines of text
-//! that name the image as the disk's one extent, so VMware Workstation, Fusion and ESXi, and
-//! VirtualBox, attach a raw image as it is, with nothing converted or copied.
+//! that name the image as the disk's one extent, so VMware Workstation attaches a raw image as it
+//! is, with nothing converted or copied.
 
 use anyhow::{Context, Result, ensure};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Where the raw image of a disk written as `<name>.vmdk` goes: `<name>-flat.vmdk` beside it, as
@@ -48,7 +49,64 @@ pub fn descriptor(extent: &str, size: u64, cid: u32) -> Result<String> {
     ))
 }
 
-/// Writes at `path` a descriptor of `image`, a raw image of `size` bytes in the same folder.
+/// The sectors a descriptor gives the image `extent`, where that is the disk's one extent.
+fn sectors_of(descriptor: &str, extent: &str) -> Option<u64> {
+    let mut extents = descriptor.lines().filter(|l| {
+        ["RW ", "RDONLY ", "NOACCESS "]
+            .iter()
+            .any(|a| l.starts_with(a))
+    });
+    let (line, None) = (extents.next()?, extents.next()) else {
+        return None;
+    };
+    let (_, rest) = line.split_once(' ')?;
+    let (sectors, what) = rest.split_once(' ')?;
+    (what.trim_end() == format!("FLAT \"{extent}\" 0"))
+        .then(|| sectors.parse().ok())
+        .flatten()
+}
+
+/// The sectors the file at `path` gives `image`, where it is a descriptor of it, or None where
+/// there is no file. Any other file is refused: a descriptor's name beside an installer image is
+/// reims-util's choice, and the person may keep a disk there, such as the image converted with
+/// another tool.
+pub fn described(path: &Path, image: &Path) -> Result<Option<u64>> {
+    let mut head = Vec::new();
+    match std::fs::File::open(path) {
+        Ok(f) => f.take(64 << 10).read_to_end(&mut head),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => Err(e),
+    }
+    .with_context(|| format!("read {}", path.display()))?;
+    let extent = image.file_name().and_then(|n| n.to_str());
+    let sectors = String::from_utf8(head)
+        .ok()
+        .zip(extent)
+        .and_then(|(text, extent)| sectors_of(&text, extent))
+        .with_context(|| {
+            format!(
+                "{} is there already and is no descriptor of {}: move it away, or make the image \
+                 in another folder",
+                path.display(),
+                image.display()
+            )
+        })?;
+    Ok(Some(sectors))
+}
+
+/// Writes at `path` a descriptor of the installer image `image`, of `size` bytes, unless one is
+/// there: the image a run finds whole is left as it is, and so is its descriptor, whose content
+/// ID a snapshot of the VM names. A file that is no descriptor of the image is refused
+/// ([`described`]).
+pub fn describe_installer(path: &Path, image: &Path, size: u64) -> Result<()> {
+    if described(path, image)? == Some(size / 512) {
+        return Ok(());
+    }
+    write_descriptor(path, image, size)
+}
+
+/// Writes at `path`, through a `.part` file renamed over it, a descriptor of `image`, a raw image
+/// of `size` bytes in the same folder.
 pub fn write_descriptor(path: &Path, image: &Path, size: u64) -> Result<()> {
     let extent = image
         .file_name()
@@ -69,8 +127,10 @@ pub fn write_descriptor(path: &Path, image: &Path, size: u64) -> Result<()> {
     );
     // Any but the two values that mean "none".
     let cid = getrandom::u32().map_err(|e| anyhow::anyhow!("random: {e}"))? % 0xffff_fffe;
-    std::fs::write(path, descriptor(extent, size, cid)?)
-        .with_context(|| format!("write {}", path.display()))
+    let text = descriptor(extent, size, cid)?;
+    let part = crate::http::part_path(path);
+    std::fs::write(&part, text).with_context(|| format!("write {}", part.display()))?;
+    std::fs::rename(&part, path).with_context(|| format!("write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -111,6 +171,36 @@ mod tests {
         assert!(d.contains("\nRW 8 FLAT \"installer.img\" 0\n"), "{d}");
         assert!(!d.contains("\nCID=ffffffff") && !d.contains("\nCID=fffffffe"));
         assert!(write_descriptor(&dir.join("other/installer.vmdk"), &image, 4096).is_err());
+        assert!(!dir.join("installer.vmdk.part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The descriptor's name beside an installer image is reims-util's choice, so what is there
+    /// stays: a disk of the person's own, and the descriptor an earlier run wrote, whose content
+    /// ID a VM's snapshot names.
+    #[test]
+    fn keeps_what_an_installers_descriptor_would_replace() {
+        let dir = std::env::temp_dir().join(format!("reims-util-vmdk-k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("installer.img");
+        let path = dir.join("installer.vmdk");
+        // The image converted to VMware's own format, and a descriptor of its parts.
+        let parts = descriptor("installer-f001.vmdk", 4096, 1).unwrap();
+        for other in [b"KDMV\x01\0\0\0\xff".as_slice(), parts.as_bytes()] {
+            std::fs::write(&path, other).unwrap();
+            let e = describe_installer(&path, &image, 4096).unwrap_err();
+            assert!(e.to_string().contains("no descriptor of"), "{e}");
+            assert_eq!(std::fs::read(&path).unwrap(), other);
+        }
+        std::fs::remove_file(&path).unwrap();
+        describe_installer(&path, &image, 4096).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        describe_installer(&path, &image, 4096).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        // An image of another size gets a new one.
+        describe_installer(&path, &image, 8192).unwrap();
+        assert_eq!(described(&path, &image).unwrap(), Some(16));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -114,7 +114,14 @@ pub fn build(o: &Options, r: &dyn Reporter) -> Result<Outputs> {
     let ids = image::existing_ids(&o.output, format);
     let disk = image::esp_disk(DISK_SIZE, "OPENCORE", &files, ids)?;
     image::write(&disk, &o.output, format)?;
-    r.note(&format!("Wrote {}", o.output.display()));
+    r.note(&match format {
+        Format::Vmdk => format!(
+            "Wrote {} and the image it names, {}: keep the two in one folder",
+            o.output.display(),
+            image::vmdk::flat_path(&o.output).display()
+        ),
+        Format::Raw | Format::Qcow2 => format!("Wrote {}", o.output.display()),
+    });
     let ovmf = match &o.ovmf_dir {
         Some(dir) => {
             progress::check(r)?;

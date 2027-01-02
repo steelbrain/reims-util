@@ -20,7 +20,8 @@
 - An OpenCore image named `.vmdk` is written as VMware attaches it: the raw image as
   `<name>-flat.vmdk` and VMware's descriptor of it (`monolithicFlat`) as `<name>.vmdk`.
   `offline-installer --vmdk` writes such a descriptor beside the installer image, naming the
-  image where it is, so nothing is copied.
+  image where it is, so nothing is copied. It keeps one an earlier run wrote, and
+  refuses a file of that name that is something else before it downloads anything.
 - `opencore --merge-config PLIST` puts a plist's keys over the made config.plist last:
   dictionaries merge key by key, and anything else replaces what was there. It can be given more
   than once, merged in order.

@@ -166,8 +166,8 @@ pub struct OfflineArgs {
     #[arg(long, value_name = "FILE")]
     package: Option<PathBuf>,
     /// Also write VMware's descriptor of the image beside it (<image name>.vmdk), which VMware
-    /// attaches as a disk; the image stays as it is
-    #[arg(long)]
+    /// Workstation attaches as a disk; the image stays as it is
+    #[arg(long, conflicts_with = "print_urls")]
     vmdk: bool,
 }
 
@@ -330,14 +330,21 @@ fn run_command(command: Command, json: bool, r: &dyn Reporter) -> Result<()> {
                 }
                 return finish(json, i);
             }
+            let vmdk = a.vmdk.then(|| {
+                let image = a.installer.output.join(i.offline_installer_name());
+                (image.with_extension("vmdk"), image)
+            });
+            if let Some((path, image)) = &vmdk {
+                // Before anything is downloaded.
+                crate::image::vmdk::described(path, image)?;
+            }
             let mut out =
                 installer::offline_installer(i, &a.installer.output, a.package.as_deref(), r)?;
-            if a.vmdk {
-                let path = out.image.with_extension("vmdk");
+            if let Some((path, _)) = vmdk {
                 let len = std::fs::metadata(&out.image)
                     .with_context(|| format!("read {}", out.image.display()))?
                     .len();
-                crate::image::vmdk::write_descriptor(&path, &out.image, len)?;
+                crate::image::vmdk::describe_installer(&path, &out.image, len)?;
                 out.vmdk = Some(path);
             }
             if !json {
