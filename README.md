@@ -128,6 +128,12 @@ what a VM other than q35 on KVM needs. A dictionary merges key by key, so a plis
 value or an array, takes the place of what was there, so one that gives `UEFI > ReservedMemory`
 gives the whole list. Repeat it for more plists, merged in the order you give them.
 
+reims-util doesn't check these keys: a misspelled one or a value of the wrong type goes into the
+image as it is, and OpenCore may ignore it or not boot. A list of yours also takes the place of what
+other options put there: `Kernel > Add` replaces the kexts of `--add-kext`, and `Kernel > Patch` the
+patches that hide the VM. When `reims-ctl` makes a VM's OpenCore image again, the new one is without
+your keys.
+
 ```sh
 reims-util opencore -o OpenCore.qcow2 --merge-config mine.plist
 ```

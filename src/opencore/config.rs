@@ -306,6 +306,32 @@ pub fn merge(base: &mut Dictionary, over: &Dictionary) {
     }
 }
 
+/// The Mac the made config presents: `o`'s, with what a merged plist puts in its place, so that
+/// what reims-util prints is what the image holds.
+pub fn presented(o: &Options) -> Smbios {
+    let mut id = o.smbios.clone();
+    let Some(generic) = (o.merge.get("PlatformInfo"))
+        .and_then(Value::as_dictionary)
+        .and_then(|p| p.get("Generic")?.as_dictionary())
+    else {
+        return id;
+    };
+    for (key, field) in [
+        ("SystemProductName", &mut id.model),
+        ("SystemSerialNumber", &mut id.serial),
+        ("MLB", &mut id.mlb),
+        ("SystemUUID", &mut id.uuid),
+    ] {
+        if let Some(v) = generic.get(key).and_then(Value::as_string) {
+            *field = v.to_string();
+        }
+    }
+    if let Some(rom) = generic.get("ROM").and_then(Value::as_data) {
+        id.rom = rom.iter().map(|b| format!("{b:02X}")).collect();
+    }
+    id
+}
+
 /// The Apple NVRAM variables the image sets. A language is only set when one is asked for: left
 /// out, macOS's installer asks which language to use.
 fn apple_nvram(c: &mut Dictionary, o: &Options) -> Result<()> {
@@ -651,6 +677,26 @@ mod tests {
         );
         assert_eq!(at(&["UEFI", "Audio", "AudioDevice"]), "".into());
         assert_eq!(at(&["UEFI", "Output", "Resolution"]), "1440x900@32".into());
+    }
+
+    /// The identity reims-util prints, for the next image to be given, is the one the image holds.
+    #[test]
+    fn the_identity_told_is_the_merged_one() {
+        let mut o = nvram_options("");
+        assert_eq!(presented(&o), o.smbios);
+        let mut generic = Dictionary::new();
+        generic.insert("SystemSerialNumber".into(), "C02AAAAAPN5T".into());
+        generic.insert("ROM".into(), Value::Data(vec![0x0a, 0xff, 0, 1, 2, 3]));
+        generic.insert("ProcessorType".into(), 0.into());
+        let mut info = Dictionary::new();
+        info.insert("Generic".into(), Value::Dictionary(generic));
+        o.merge
+            .insert("PlatformInfo".into(), Value::Dictionary(info));
+        let told = presented(&o);
+        assert_eq!(told.serial, "C02AAAAAPN5T");
+        assert_eq!(told.rom, "0AFF00010203");
+        assert_eq!(told.mlb, o.smbios.mlb);
+        assert_eq!(told.uuid, o.smbios.uuid);
     }
 
     #[test]

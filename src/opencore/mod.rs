@@ -139,7 +139,7 @@ pub fn build(o: &Options, r: &dyn Reporter) -> Result<Outputs> {
         image: o.output.clone(),
         format,
         opencore: VERSION,
-        smbios: o.config.smbios.clone(),
+        smbios: config::presented(&o.config),
         kexts: kext_names,
         ovmf,
     })

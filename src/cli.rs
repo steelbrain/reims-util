@@ -124,7 +124,8 @@ pub struct OpencoreArgs {
     #[arg(long = "add-dir", value_name = "DIR[,DEST]", value_parser = opencore::parse_dir)]
     pub add_dir: Vec<opencore::AddDir>,
     /// A plist whose keys go over the made config.plist last: a dictionary merges key by key,
-    /// anything else (a value, an array) replaces. Repeat it for more, merged in the order given
+    /// anything else (a value, an array) replaces. The keys aren't checked. Repeat it for more,
+    /// merged in the order given
     #[arg(long = "merge-config", value_name = "PLIST")]
     pub merge_config: Vec<PathBuf>,
     /// Accepted and ignored: --no-apv-arm64-port and --no-video, whose kexts images no longer
