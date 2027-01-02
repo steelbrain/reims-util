@@ -746,15 +746,15 @@ fn offline_lines(out: &installer::Outputs) -> Vec<Line<'static>> {
         ok_line(&format!("{} offline installer", out.installer.label())),
         detail("Installer", &abs(&out.image)),
     ];
-    v.push(next_line(&format!(
-        "reims-ctl create mac --opencore OpenCore.qcow2 --installer {}",
-        shell(&abs(&out.image))
-    )));
+    v.push(next_line(&installer::create_command(&shell(&abs(
+        &out.image
+    )))));
     v.push(detail(
         "Then",
         "in Recovery, erase the VM's disk in Disk Utility (APFS), and in Utilities > Terminal run",
     ));
     v.push(command_line("", installer::IMAGE_COMMAND));
+    v.push(detail("Network", installer::NO_NETWORK));
     v
 }
 

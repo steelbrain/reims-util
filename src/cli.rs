@@ -181,7 +181,7 @@ macOS-<name>-online-installer.dmg, as Apple serves it, checked against Apple's s
 
 In Recovery, erase the VM's disk in Disk Utility (APFS), then pick Reinstall macOS.";
 
-const OFFLINE_HELP: &str = "\
+pub const OFFLINE_HELP: &str = "\
 VERSION is a version (26.7.1, or 26 for the newest 26), a build (25G241), Apple's product ID,
 a name (tahoe, for the newest Tahoe) or latest. The installer is
 macOS-<name>-<version>-<build>-offline-installer.img, a disk image of two volumes: the
@@ -190,13 +190,16 @@ script that installs it, on an HFS+ volume Recovery mounts by itself. An image a
 reims-util made, its installer on exFAT, is made again from the installer it holds.
 
   reims-util offline-installer 26.7.1
-  reims-ctl create mac --opencore OpenCore.qcow2 \\
+  reims-ctl create mac --opencore OpenCore.qcow2 --network false \\
     --installer macOS-Tahoe-26.7.1-25G241-offline-installer.img
 
 In Recovery, erase the VM's disk in Disk Utility (APFS), then open Utilities > Terminal and
 run:
 
   sh /Volumes/Installer/install-macos.sh
+
+With a network, Apple's installer can still download an update while it installs, so this VM has
+none. Once macOS is installed, `reims-ctl set mac --network` turns it on from the VM's next start.
 
 The package, the bulk of it, can come from a download manager instead: --print-urls prints its
 URL, and --package uses the file, checked chunk by chunk against Apple's chunklist.
@@ -354,12 +357,12 @@ fn run_command(command: Command, json: bool, r: &dyn Reporter) -> Result<()> {
                     println!("{}", v.display());
                 }
                 eprintln!(
-                    "\nTo install {} in a VM:\n  reims-ctl create mac --opencore OpenCore.qcow2 \
-                     --installer {}\nthen, in Recovery, erase the VM's disk in Disk Utility \
-                     (APFS), open Utilities > Terminal and run:\n  {}",
+                    "\nTo install {} in a VM:\n  {}\nthen, in Recovery, erase the VM's disk in Disk \
+                     Utility (APFS), open Utilities > Terminal and run:\n  {}\n\n{}",
                     out.installer.label(),
-                    out.image.display(),
-                    installer::IMAGE_COMMAND
+                    installer::create_command(&out.image.display().to_string()),
+                    installer::IMAGE_COMMAND,
+                    installer::NO_NETWORK
                 );
             }
             finish(json, &out)

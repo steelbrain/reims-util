@@ -25,6 +25,8 @@
 - `opencore --merge-config PLIST` puts a plist's keys over the made config.plist last:
   dictionaries merge key by key, and anything else replaces what was there. It can be given more
   than once, merged in order.
+- `offline-installer` says to install with the VM's network off: with one, Apple's installer can
+  download an update while it installs, though the image holds all of macOS.
 - `offline-installer --print-urls` prints the URLs of the installer's package and its chunklist,
   to download the package with a download manager, and `--package FILE` copies that file into the
   image instead of downloading it, checked chunk by chunk against Apple's chunklist. A file of

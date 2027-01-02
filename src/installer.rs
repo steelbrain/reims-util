@@ -311,6 +311,18 @@ fn check_toc(f: &mut File, offset: u64, digest: &str) -> Result<()> {
 /// HFS Plus volume, labelled `Installer`, mounts at `/Volumes/Installer`.
 pub const IMAGE_COMMAND: &str = "sh /Volumes/Installer/install-macos.sh";
 
+/// Why the VM has no network while macOS installs from an offline installer, and how it gets one
+/// afterwards.
+pub const NO_NETWORK: &str = "The image holds all of macOS. With a network, Apple's installer can \
+    still download an update while it installs, so this VM has none. Once macOS is installed, \
+    `reims-ctl set mac --network` turns it on from the VM's next start.";
+
+/// The command that makes a VM with reims-ctl to install macOS from the offline installer
+/// `image`, given as a shell word.
+pub fn create_command(image: &str) -> String {
+    format!("reims-ctl create mac --opencore OpenCore.qcow2 --installer {image} --network false")
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Outputs {
     pub installer: Installer,
@@ -1034,6 +1046,14 @@ mod tests {
             None
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An image that holds all of macOS looks broken where its install downloads macOS again.
+    #[test]
+    fn an_offline_install_is_told_to_have_no_network() {
+        let c = create_command("'a b.img'");
+        assert!(c.contains(" --installer 'a b.img'") && c.contains(" --network false"));
+        assert!(crate::cli::OFFLINE_HELP.contains(" --network false"));
     }
 
     #[test]

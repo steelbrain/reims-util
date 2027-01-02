@@ -208,9 +208,14 @@ image, each checked against Apple's chunklist for it, so the installer, up to 18
 your disk twice.
 
 ```sh
-reims-ctl create mac --opencore OpenCore.qcow2 \
+reims-ctl create mac --opencore OpenCore.qcow2 --network false \
   --installer macOS-Tahoe-26.6.2-25G83-offline-installer.img --start
 ```
+
+The image holds all of macOS, but with a network Apple's installer can still download an update
+while it installs, which reims-util can't turn off. `--network false` makes the VM without one. Once
+macOS is installed, `reims-ctl set mac --network` turns it on from the VM's next start. In another
+VM program, disconnect the VM's network card for the install.
 
 reims-ctl uses the image where it is, read-only, so it isn't copied again. For VMware Workstation,
 `--vmdk` also writes `macOS-…-offline-installer.vmdk` beside the image: VMware's descriptor of it,
