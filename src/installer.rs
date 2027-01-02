@@ -318,6 +318,9 @@ pub struct Outputs {
     /// current recovery image came out, which boots the earlier one.
     pub recovery: Option<String>,
     pub image: PathBuf,
+    /// VMware's descriptor of the image, when one was asked for (`--vmdk`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vmdk: Option<PathBuf>,
 }
 
 const PACKAGE: &str = "InstallAssistant.pkg";
@@ -398,6 +401,7 @@ pub fn offline_installer(
         installer: inst.clone(),
         recovery: Some(rec.product.clone()),
         image: path.clone(),
+        vmdk: None,
     };
     let mut rec_check = rec.check();
     if path.exists() {
